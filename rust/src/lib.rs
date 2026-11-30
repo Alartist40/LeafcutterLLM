@@ -117,7 +117,6 @@ pub mod ornith_kernels;
 pub mod streaming_ornith;
 pub mod profiles;
 pub mod bpe_tokenizer;
-pub mod safetensor_backend;
 pub mod safetensors_loader;
 pub mod shard;
 pub mod tokenizer;

@@ -483,7 +483,6 @@ fn cmd_run_safetensor(model_arg: &str, mut temp: f32, _top_p: f32, max_tokens: u
     eprintln!();
     eprintln!("Type /bye to exit, /clear to reset context, /help for commands.");
 
-    let model_dir = path.to_string_lossy().to_string();
     let mut conversation: Vec<(String, String)> = Vec::new();
     let mut system_prompt = String::new();
     let mut total_tokens = 0usize;
@@ -578,30 +577,21 @@ fn cmd_run_safetensor(model_arg: &str, mut temp: f32, _top_p: f32, max_tokens: u
         eprintln!();
 
         let gen_start = std::time::Instant::now();
-        let stop = profile.stop_tokens.iter().map(|s| s.1.to_string()).collect::<Vec<_>>();
         let cb_start = std::time::Instant::now();
         let mut first_token_time: Option<std::time::Duration> = None;
-        let result = leafcutter::safetensor_backend::stream(
-            &model_dir,
-            &prompt,
-            max_tokens,
-            temp,
-            0.95,
-            20,
-            &stop,
-            |text, in_thinking| {
-                if first_token_time.is_none() {
-                    first_token_time = Some(cb_start.elapsed());
-                }
-                if in_thinking {
-                    eprint!("💭{}", text);
-                } else {
+        let mut count = 0usize;
+        let result = leafcutter::streaming_ornith::StreamingOrnith::open(&path)
+            .and_then(|mut ornith| {
+                ornith.generate_stream_with(&prompt, max_tokens, &[], |text| {
+                    if first_token_time.is_none() {
+                        first_token_time = Some(cb_start.elapsed());
+                    }
+                    count += 1;
                     eprint!("{}", text);
-                }
-                let _ = std::io::stdout().flush();
-                true
-            },
-        );
+                    let _ = std::io::stdout().flush();
+                })?;
+                Ok(count)
+            });
         let gen_elapsed = gen_start.elapsed();
         eprintln!();
         match result {
@@ -617,8 +607,7 @@ fn cmd_run_safetensor(model_arg: &str, mut temp: f32, _top_p: f32, max_tokens: u
                 conversation.push(("assistant".into(), String::new()));
             }
             Err(e) => {
-                eprintln!("[safetensor backend error] {}", e);
-                eprintln!("Hint: install Python deps:  pip install transformers torch safetensors");
+                eprintln!("[safetensor engine error] {}", e);
                 continue;
             }
         }

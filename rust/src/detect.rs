@@ -414,9 +414,7 @@ pub fn choose_tier(
     };
 
     let need = model_size_bytes.saturating_add(reserve_bytes);
-    if model_gb > 20.0 && need > total_ram_bytes {
-        Tier::StreamingCpu
-    } else if need <= total_ram_bytes {
+    if need <= total_ram_bytes {
         Tier::FastCpu
     } else {
         Tier::StreamingCpu

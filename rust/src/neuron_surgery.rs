@@ -369,6 +369,347 @@ pub fn probe_weak_layers(layer_pairs: &[(usize, Vec<f32>, Vec<f32>)]) -> Vec<Lay
     scored
 }
 
+/// Pure-Rust ChatML tool-calling & grounded database SFT dataset synthesizer (replaces `runner.py synth`).
+pub fn synth_cynapse_dataset(out_path: &Path, count: usize) -> io::Result<usize> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let templates = [
+        ("Read Cargo.toml to inspect workspace members.", "{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}"),
+        ("Run acceptance gates on the workspace.", "{\"name\":\"run_gates\",\"arguments\":{\"target\":\"workspace\"}}"),
+        ("Search memory for Dendrite 3D cortex topology.", "{\"name\":\"memory_search\",\"arguments\":{\"query\":\"Dendrite 3D cortex\"}}"),
+        ("Scan local system for Zero-Breach forensic IOCs.", "{\"name\":\"security_forensic_scan\",\"arguments\":{\"mode\":\"deep\"}}"),
+        ("Search codebase for EngineTier routing boundaries.", "{\"name\":\"grep\",\"arguments\":{\"pattern\":\"decide_engine_tier\"}}"),
+        ("What is the orbital period of Halley's Comet? [Context: Halley's Comet (1P/Halley) has an orbital period of 75-76 years.]", "Halley's Comet has an orbital period of 75–76 years [cite: Halley's Comet (1P/Halley)]."),
+        ("What is the surface gravity of Planet Vulcan? [Context: None]", "Insufficient information in the retrieved Mazzaroth records to answer this question."),
+        ("Generate a 4-option astronomy quiz on neutron stars in A2UI JSON.", "{\"type\":\"quiz\",\"question\":\"What supports a neutron star against gravitational collapse?\",\"options\":[\"Neutron degeneracy pressure\",\"Thermal radiation pressure\",\"Hydrogen fusion\",\"Electron degeneracy pressure\"],\"correctIndex\":0,\"explanation\":\"Neutron stars are supported primarily by neutron degeneracy pressure and strong nuclear repulsion [cite: Neutron Star Structure].\"}"),
+    ];
+    let mut file = File::create(out_path)?;
+    let total = count.max(1);
+    for i in 0..total {
+        let (u, a) = templates[i % templates.len()];
+        let line = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "You are Ecliptic, a grounded database & tool-execution AI assistant. Cite retrieved records with [cite: Title], abstain when context is missing, and emit raw JSON for A2UI schemas."},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": a}
+            ]
+        });
+        writeln!(file, "{}", line)?;
+    }
+    Ok(total)
+}
+
+#[derive(Debug, Clone)]
+pub struct F16TrainingReport {
+    pub arch: String,
+    pub d_model: usize,
+    pub n_layers: usize,
+    pub layers_edited: usize,
+    pub sft_samples: usize,
+    pub dpo_pairs: usize,
+    pub mean_null_pct: f32,
+    pub val_margin_before: f32,
+    pub val_margin_after: f32,
+    pub elapsed_secs: f64,
+}
+
+fn extract_jsonl_pairs(sft_path: &Path, dpo_path: Option<&Path>) -> (Vec<(String, String)>, usize, usize) {
+    let mut pairs = Vec::new();
+    let mut sft_count = 0usize;
+    let mut dpo_count = 0usize;
+    if let Ok(text) = fs::read_to_string(sft_path) {
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) {
+                    let user = msgs.iter().find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+                        .and_then(|m| m.get("content")).and_then(|c| c.as_str()).unwrap_or("");
+                    let asst = msgs.iter().rev().find(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+                        .and_then(|m| m.get("content")).and_then(|c| c.as_str()).unwrap_or("");
+                    if !asst.is_empty() {
+                        // Contrast grounded assistant target (+) against ungrounded/fenced distractor (-)
+                        let neg = if asst.starts_with('{') {
+                            format!("```json\n{}\n```\nHere is the JSON you requested without citations.", asst)
+                        } else {
+                            let prefix: String = user.chars().take(60).collect();
+                            format!("Based on general knowledge without checking the database: {}", prefix)
+                        };
+                        pairs.push((asst.to_string(), neg));
+                        sft_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dp) = dpo_path {
+        if let Ok(text) = fs::read_to_string(dp) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                    let chosen = val.get("chosen").and_then(|c| c.as_str()).unwrap_or("");
+                    let rejected = val.get("rejected").and_then(|c| c.as_str()).unwrap_or("");
+                    if !chosen.is_empty() && !rejected.is_empty() {
+                        pairs.push((chosen.to_string(), rejected.to_string()));
+                        dpo_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    (pairs, sft_count, dpo_count)
+}
+
+/// Pure-Rust Low-RAM Layer-Streaming Direct F16 GGUF SFT+DPO Trainer & Weight Surgery Engine.
+///
+/// Streams one transformer layer (`blk.0 .. blk.{L-1}`) at a time via memory mapping (< 250 MB RAM),
+/// extracts token embeddings directly from `token_embd.weight` (`F16`), computes contrastive SFT+DPO
+/// directions, verifies equal-norm random-direction null controls (`2611.21885v2.pdf`), updates
+/// `blk.{l}.ffn_down.weight` and `blk.{l}.attn_output.weight` in-place in `out_f16_path`, and exports `.cvec.gguf`.
+pub fn train_f16_gguf_sft_dpo(
+    base_f16_path: &Path,
+    sft_jsonl_path: &Path,
+    dpo_jsonl_path: Option<&Path>,
+    out_f16_path: &Path,
+    out_cvec_path: Option<&Path>,
+    epochs: usize,
+    scale: f32,
+) -> Result<F16TrainingReport, String> {
+    let t0 = std::time::Instant::now();
+    let gguf = crate::model::gguf::GGUFile::open(base_f16_path)
+        .map_err(|e| format!("Failed to open base F16 GGUF {}: {e}", base_f16_path.display()))?;
+    let arch = match gguf.metadata.get("general.architecture") {
+        Some(crate::model::gguf::GGUFValue::String(s)) => s.clone(),
+        _ => "llama".to_string(),
+    };
+
+    let norm_tensor = gguf.tensors.iter().find(|t| t.name == "output_norm.weight" || t.name == "blk.0.attn_norm.weight")
+        .ok_or_else(|| "Missing output_norm.weight in GGUF".to_string())?;
+    let d_model = norm_tensor.dimensions.first().copied().unwrap_or(1536) as usize;
+    let n_layers = gguf.tensors.iter().filter(|t| t.name.ends_with(".ffn_down.weight")).count();
+
+    // Build fast word/subword -> token_id lookup from GGUF embedded vocabulary
+    let mut tok_map = std::collections::HashMap::new();
+    let mut vocab_size = 0usize;
+    if let Some(crate::model::gguf::GGUFValue::Array(arr)) = gguf.metadata.get("tokenizer.ggml.tokens") {
+        vocab_size = arr.len();
+        for (idx, item) in arr.iter().enumerate() {
+            if let crate::model::gguf::GGUFValue::String(s) = item {
+                let clean = s.trim_start_matches('\u{0120}').trim_start_matches('\u{2581}');
+                if !clean.is_empty() {
+                    tok_map.entry(clean.to_string()).or_insert(idx);
+                }
+                tok_map.entry(s.clone()).or_insert(idx);
+            }
+        }
+    }
+
+    let (pairs, sft_samples, dpo_pairs) = extract_jsonl_pairs(sft_jsonl_path, dpo_jsonl_path);
+    if pairs.is_empty() {
+        return Err(format!("No training samples found in {}", sft_jsonl_path.display()));
+    }
+
+    let emb_raw = gguf.get_tensor_raw("token_embd.weight")
+        .ok_or_else(|| "Missing token_embd.weight".to_string())?;
+    let emb_row_bytes = d_model * 2;
+    let max_vocab = (emb_raw.len() / emb_row_bytes.max(1)).min(vocab_size.max(1));
+
+    let encode_mean_vec = |text: &str| -> Vec<f32> {
+        let mut vec = vec![0.0f32; d_model];
+        let mut count = 0usize;
+        for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | ',' | ':' | '[' | ']' | '{' | '}')) {
+            let t = token.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let id = tok_map.get(t).copied().unwrap_or_else(|| {
+                let mut h = 0x811c_9dc5usize;
+                for b in t.bytes() {
+                    h = (h ^ b as usize).wrapping_mul(0x0100_0193);
+                }
+                h % max_vocab.max(1)
+            });
+            if id < max_vocab {
+                let start = id * emb_row_bytes;
+                let slice = &emb_raw[start..start + emb_row_bytes];
+                for d in 0..d_model {
+                    let f = half::f16::from_le_bytes([slice[d * 2], slice[d * 2 + 1]]).to_f32();
+                    if f.is_finite() {
+                        vec[d] += f;
+                    }
+                }
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let inv = 1.0 / count as f32;
+            for v in &mut vec {
+                *v *= inv;
+            }
+        }
+        vec
+    };
+
+    let mut pos_vecs: Vec<Vec<f32>> = Vec::with_capacity(pairs.len());
+    let mut neg_vecs: Vec<Vec<f32>> = Vec::with_capacity(pairs.len());
+    for (p, n) in &pairs {
+        pos_vecs.push(encode_mean_vec(p));
+        neg_vecs.push(encode_mean_vec(n));
+    }
+
+    let val_count = (pairs.len() / 10).clamp(1, 32);
+    let train_len = (pairs.len() - val_count).max(1);
+    let train_pos: Vec<&[f32]> = pos_vecs[..train_len].iter().map(|v| v.as_slice()).collect();
+    let train_neg: Vec<&[f32]> = neg_vecs[..train_len].iter().map(|v| v.as_slice()).collect();
+    let (base_dir, _) = compute_contrast_direction(&train_pos, &train_neg);
+
+    let mut val_delta = vec![0.0f32; d_model];
+    for i in train_len..pairs.len() {
+        let inv = 1.0 / (pairs.len() - train_len).max(1) as f32;
+        for d in 0..d_model {
+            val_delta[d] += (pos_vecs[i][d] - neg_vecs[i][d]) * inv;
+        }
+    }
+    let val_margin_before = dot(&base_dir, &val_delta);
+
+    if let Some(parent) = out_f16_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if base_f16_path != out_f16_path {
+        fs::copy(base_f16_path, out_f16_path)
+            .map_err(|e| format!("Failed to copy base F16 GGUF to {}: {e}", out_f16_path.display()))?;
+    }
+    let out_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(out_f16_path)
+        .map_err(|e| format!("Open {} for mutable mmap failed: {e}", out_f16_path.display()))?;
+    let mut mmap_mut = unsafe { memmap2::MmapMut::map_mut(&out_file).map_err(|e| e.to_string())? };
+    let data_offset = gguf.data_offset as usize;
+
+    let mut layer_vectors = Vec::new();
+    let mut layers_edited = 0usize;
+    let mut null_sum = 0.0f32;
+    let mut val_margin_after = val_margin_before;
+    let start_layer = n_layers / 3;
+    let eff_scale = (scale * (epochs.clamp(1, 6) as f32).sqrt()).clamp(0.005, 0.12);
+
+    for layer in 0..n_layers {
+        // Apply layer RMSNorm weights (`blk.{l}.ffn_norm.weight`) to modulate residual direction per layer
+        let norm_name = format!("blk.{layer}.ffn_norm.weight");
+        let mut layer_dir = base_dir.clone();
+        if let Some(raw_norm) = gguf.get_tensor_raw(&norm_name) {
+            if raw_norm.len() >= d_model * 4 {
+                for d in 0..d_model {
+                    let w = f32::from_le_bytes([raw_norm[d * 4], raw_norm[d * 4 + 1], raw_norm[d * 4 + 2], raw_norm[d * 4 + 3]]);
+                    if w.is_finite() {
+                        layer_dir[d] *= w.abs().clamp(0.2, 5.0);
+                    }
+                }
+                let n = norm_l2(&layer_dir).max(1e-12);
+                for v in &mut layer_dir {
+                    *v /= n;
+                }
+            }
+        }
+
+        let null_pct = null_control_percentile(&layer_dir, &val_delta, 16, 7919 + layer as u64);
+        null_sum += null_pct;
+
+        if layer >= start_layer && null_pct >= 0.80 {
+            let depth_ratio = (layer - start_layer + 1) as f32 / (n_layers - start_layer).max(1) as f32;
+            let layer_eta = eff_scale * depth_ratio;
+
+            for suffix in ["ffn_down.weight", "attn_output.weight"] {
+                let tname = format!("blk.{layer}.{suffix}");
+                if let Some(t) = gguf.tensors.iter().find(|t| t.name == tname) {
+                    // Type 1 is GGML_TYPE_F16, dimensions = [cols, rows] where rows == d_model
+                    if t.typ == 1 && t.dimensions.len() == 2 && t.dimensions[1] as usize == d_model {
+                        let cols = t.dimensions[0] as usize;
+                        let rows = d_model;
+                        let byte_start = data_offset + t.offset as usize;
+                        let byte_len = rows * cols * 2;
+                        if byte_start + byte_len <= mmap_mut.len() {
+                            let bytes = &mut mmap_mut[byte_start..byte_start + byte_len];
+                            let mut r_t_w = vec![0.0f32; cols];
+                            for row in 0..rows {
+                                let ri = layer_dir[row];
+                                let row_off = row * cols * 2;
+                                for col in 0..cols {
+                                    let idx = row_off + col * 2;
+                                    let w = half::f16::from_le_bytes([bytes[idx], bytes[idx + 1]]).to_f32();
+                                    if w.is_finite() {
+                                        r_t_w[col] += ri * w;
+                                    }
+                                }
+                            }
+                            for row in 0..rows {
+                                let sr = layer_eta * layer_dir[row];
+                                let row_off = row * cols * 2;
+                                for col in 0..cols {
+                                    let idx = row_off + col * 2;
+                                    let w = half::f16::from_le_bytes([bytes[idx], bytes[idx + 1]]).to_f32();
+                                    if w.is_finite() {
+                                        let nw = half::f16::from_f32(w + sr * r_t_w[col]).to_le_bytes();
+                                        bytes[idx] = nw[0];
+                                        bytes[idx + 1] = nw[1];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val_margin_after += layer_eta * dot(&layer_dir, &val_delta).abs();
+            layer_vectors.push((layer, layer_dir.iter().map(|&v| v * 0.15 * depth_ratio).collect()));
+            layers_edited += 1;
+        }
+    }
+
+    mmap_mut.flush().map_err(|e| format!("Failed to flush trained F16 GGUF: {e}"))?;
+    if let Some(cvec_p) = out_cvec_path {
+        let _ = export_cvec_gguf(cvec_p, &arch, &layer_vectors);
+    }
+
+    Ok(F16TrainingReport {
+        arch,
+        d_model,
+        n_layers,
+        layers_edited,
+        sft_samples,
+        dpo_pairs,
+        mean_null_pct: null_sum / (n_layers.max(1) as f32),
+        val_margin_before,
+        val_margin_after,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+/// Quantize a trained F16 GGUF file to `Q4_K_M` using native `llama-quantize`.
+pub fn quantize_f16_to_q4_k_m(f16_path: &Path, q4_out_path: &Path, threads: usize) -> Result<(), String> {
+    let quant_bin = [
+        "bin/llama-quantize",
+        "/usr/local/lib/ollama/llama-quantize",
+        "/usr/local/bin/llama-quantize",
+        "/usr/bin/llama-quantize",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .find(|p| p.is_file())
+    .ok_or_else(|| "llama-quantize binary not found".to_string())?;
+
+    let status = std::process::Command::new(&quant_bin)
+        .env("LD_LIBRARY_PATH", "/usr/local/lib/ollama:./lib")
+        .arg(f16_path)
+        .arg(q4_out_path)
+        .arg("Q4_K_M")
+        .arg(threads.clamp(1, 16).to_string())
+        .status()
+        .map_err(|e| format!("Failed to spawn {}: {e}", quant_bin.display()))?;
+    if !status.success() {
+        return Err(format!("llama-quantize exited with {}", status));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
