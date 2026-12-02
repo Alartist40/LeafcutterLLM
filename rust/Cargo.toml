@@ -14,22 +14,6 @@ path = "src/lib.rs"
 name = "leafcutter"
 path = "src/main.rs"
 
-[[bin]]
-name = "benchmark_models"
-path = "src/bin/benchmark_models.rs"
-
-[[bin]]
-name = "comprehensive_diagnostic"
-path = "src/bin/comprehensive_diagnostic.rs"
-
-[[bin]]
-name = "inspect_ornith"
-path = "src/bin/inspect_ornith.rs"
-
-[[bin]]
-name = "probe_3d"
-path = "src/bin/probe_3d.rs"
-
 [dependencies]
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }

@@ -550,25 +550,67 @@ pub fn train_f16_gguf_sft_dpo(
 
     let mut pos_vecs: Vec<Vec<f32>> = Vec::with_capacity(pairs.len());
     let mut neg_vecs: Vec<Vec<f32>> = Vec::with_capacity(pairs.len());
+    let mut cluster_ids: Vec<usize> = Vec::with_capacity(pairs.len());
     for (p, n) in &pairs {
         pos_vecs.push(encode_mean_vec(p));
         neg_vecs.push(encode_mean_vec(n));
+        let c = if p.trim_start().starts_with('{') {
+            1 // Raw A2UI JSON / fence suppression
+        } else if p.contains("Insufficient verified evidence") || p.contains("十分な根拠が見つかりません") {
+            2 // Strict EN/JA abstention
+        } else {
+            0 // Grounded RAG citation & youth disambiguation
+        };
+        cluster_ids.push(c);
     }
 
-    let val_count = (pairs.len() / 10).clamp(1, 32);
-    let train_len = (pairs.len() - val_count).max(1);
-    let train_pos: Vec<&[f32]> = pos_vecs[..train_len].iter().map(|v| v.as_slice()).collect();
-    let train_neg: Vec<&[f32]> = neg_vecs[..train_len].iter().map(|v| v.as_slice()).collect();
-    let (base_dir, _) = compute_contrast_direction(&train_pos, &train_neg);
+    // Stratified 90/10 train/val split across all SFT + DPO clusters (never tail-only!)
+    let is_val = |i: usize| -> bool { pairs.len() >= 10 && i % 10 == 9 };
+    let train_pos: Vec<&[f32]> = (0..pairs.len()).filter(|&i| !is_val(i)).map(|i| pos_vecs[i].as_slice()).collect();
+    let train_neg: Vec<&[f32]> = (0..pairs.len()).filter(|&i| !is_val(i)).map(|i| neg_vecs[i].as_slice()).collect();
+    let (global_dir, _) = compute_contrast_direction(&train_pos, &train_neg);
 
-    let mut val_delta = vec![0.0f32; d_model];
-    for i in train_len..pairs.len() {
-        let inv = 1.0 / (pairs.len() - train_len).max(1) as f32;
-        for d in 0..d_model {
-            val_delta[d] += (pos_vecs[i][d] - neg_vecs[i][d]) * inv;
+    // Build up to 3 Gram-Schmidt orthonormalized behavioral subspace directions
+    let mut raw_dirs: Vec<Vec<f32>> = Vec::new();
+    for cid in 0..3 {
+        let cp: Vec<&[f32]> = (0..pairs.len()).filter(|&i| !is_val(i) && cluster_ids[i] == cid).map(|i| pos_vecs[i].as_slice()).collect();
+        let cn: Vec<&[f32]> = (0..pairs.len()).filter(|&i| !is_val(i) && cluster_ids[i] == cid).map(|i| neg_vecs[i].as_slice()).collect();
+        if cp.len() >= 4 {
+            let (d, n) = compute_contrast_direction(&cp, &cn);
+            if n > 1e-6 {
+                raw_dirs.push(d);
+            }
         }
     }
-    let val_margin_before = dot(&base_dir, &val_delta);
+    if raw_dirs.is_empty() {
+        raw_dirs.push(global_dir.clone());
+    }
+    let mut basis_dirs: Vec<Vec<f32>> = Vec::new();
+    for mut v in raw_dirs {
+        for prev in &basis_dirs {
+            let proj = dot(&v, prev);
+            for (x, &p) in v.iter_mut().zip(prev.iter()) {
+                *x -= proj * p;
+            }
+        }
+        let n = norm_l2(&v);
+        if n > 1e-6 {
+            for x in &mut v {
+                *x /= n;
+            }
+            basis_dirs.push(v);
+        }
+    }
+
+    let mut val_delta = vec![0.0f32; d_model];
+    let val_indices: Vec<usize> = (0..pairs.len()).filter(|&i| is_val(i)).collect();
+    let val_n = val_indices.len().max(1) as f32;
+    for i in val_indices {
+        for d in 0..d_model {
+            val_delta[d] += (pos_vecs[i][d] - neg_vecs[i][d]) / val_n;
+        }
+    }
+    let val_margin_before = dot(&global_dir, &val_delta);
 
     if let Some(parent) = out_f16_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -593,30 +635,48 @@ pub fn train_f16_gguf_sft_dpo(
     let eff_scale = (scale * (epochs.clamp(1, 6) as f32).sqrt()).clamp(0.005, 0.12);
 
     for layer in 0..n_layers {
-        // Apply layer RMSNorm weights (`blk.{l}.ffn_norm.weight`) to modulate residual direction per layer
+        // Modulate each orthogonal subspace basis vector by `blk.{l}.ffn_norm.weight`
         let norm_name = format!("blk.{layer}.ffn_norm.weight");
-        let mut layer_dir = base_dir.clone();
-        if let Some(raw_norm) = gguf.get_tensor_raw(&norm_name) {
-            if raw_norm.len() >= d_model * 4 {
-                for d in 0..d_model {
-                    let w = f32::from_le_bytes([raw_norm[d * 4], raw_norm[d * 4 + 1], raw_norm[d * 4 + 2], raw_norm[d * 4 + 3]]);
-                    if w.is_finite() {
-                        layer_dir[d] *= w.abs().clamp(0.2, 5.0);
-                    }
+        let norm_w: Option<Vec<f32>> = gguf.get_tensor_raw(&norm_name).and_then(|raw| {
+            if raw.len() < d_model * 4 {
+                return None;
+            }
+            Some((0..d_model).map(|d| {
+                let w = f32::from_le_bytes([raw[d * 4], raw[d * 4 + 1], raw[d * 4 + 2], raw[d * 4 + 3]]);
+                if w.is_finite() { w.abs().clamp(0.2, 5.0) } else { 1.0 }
+            }).collect())
+        });
+
+        let mut layer_dirs: Vec<Vec<f32>> = Vec::with_capacity(basis_dirs.len());
+        for bd in &basis_dirs {
+            let mut v = bd.clone();
+            if let Some(ref nw) = norm_w {
+                for (x, &w) in v.iter_mut().zip(nw.iter()) {
+                    *x *= w;
                 }
-                let n = norm_l2(&layer_dir).max(1e-12);
-                for v in &mut layer_dir {
-                    *v /= n;
+            }
+            for prev in &layer_dirs {
+                let proj = dot(&v, prev);
+                for (x, &p) in v.iter_mut().zip(prev.iter()) {
+                    *x -= proj * p;
                 }
+            }
+            let n = norm_l2(&v);
+            if n > 1e-6 {
+                for x in &mut v {
+                    *x /= n;
+                }
+                layer_dirs.push(v);
             }
         }
 
-        let null_pct = null_control_percentile(&layer_dir, &val_delta, 16, 7919 + layer as u64);
+        let primary_dir = &layer_dirs[0];
+        let null_pct = null_control_percentile(primary_dir, &val_delta, 16, 7919 + layer as u64);
         null_sum += null_pct;
 
         if layer >= start_layer && null_pct >= 0.80 {
             let depth_ratio = (layer - start_layer + 1) as f32 / (n_layers - start_layer).max(1) as f32;
-            let layer_eta = eff_scale * depth_ratio;
+            let per_dir_eta = (eff_scale * depth_ratio) / (layer_dirs.len() as f32).sqrt();
 
             for suffix in ["ffn_down.weight", "attn_output.weight"] {
                 let tname = format!("blk.{layer}.{suffix}");
@@ -629,26 +689,30 @@ pub fn train_f16_gguf_sft_dpo(
                         let byte_len = rows * cols * 2;
                         if byte_start + byte_len <= mmap_mut.len() {
                             let bytes = &mut mmap_mut[byte_start..byte_start + byte_len];
-                            let mut r_t_w = vec![0.0f32; cols];
+                            let mut r_t_ws: Vec<Vec<f32>> = vec![vec![0.0f32; cols]; layer_dirs.len()];
                             for row in 0..rows {
-                                let ri = layer_dir[row];
                                 let row_off = row * cols * 2;
                                 for col in 0..cols {
                                     let idx = row_off + col * 2;
                                     let w = half::f16::from_le_bytes([bytes[idx], bytes[idx + 1]]).to_f32();
                                     if w.is_finite() {
-                                        r_t_w[col] += ri * w;
+                                        for (k, ld) in layer_dirs.iter().enumerate() {
+                                            r_t_ws[k][col] += ld[row] * w;
+                                        }
                                     }
                                 }
                             }
                             for row in 0..rows {
-                                let sr = layer_eta * layer_dir[row];
                                 let row_off = row * cols * 2;
                                 for col in 0..cols {
                                     let idx = row_off + col * 2;
                                     let w = half::f16::from_le_bytes([bytes[idx], bytes[idx + 1]]).to_f32();
                                     if w.is_finite() {
-                                        let nw = half::f16::from_f32(w + sr * r_t_w[col]).to_le_bytes();
+                                        let mut delta_w = 0.0f32;
+                                        for (k, ld) in layer_dirs.iter().enumerate() {
+                                            delta_w += per_dir_eta * ld[row] * r_t_ws[k][col];
+                                        }
+                                        let nw = half::f16::from_f32(w + delta_w).to_le_bytes();
                                         bytes[idx] = nw[0];
                                         bytes[idx + 1] = nw[1];
                                     }
@@ -658,8 +722,16 @@ pub fn train_f16_gguf_sft_dpo(
                     }
                 }
             }
-            val_margin_after += layer_eta * dot(&layer_dir, &val_delta).abs();
-            layer_vectors.push((layer, layer_dir.iter().map(|&v| v * 0.15 * depth_ratio).collect()));
+            for ld in &layer_dirs {
+                val_margin_after += per_dir_eta * dot(ld, &val_delta).abs();
+            }
+            let mut combined = vec![0.0f32; d_model];
+            for ld in &layer_dirs {
+                for (c, &v) in combined.iter_mut().zip(ld.iter()) {
+                    *c += v * 0.15 * depth_ratio / (layer_dirs.len() as f32).sqrt();
+                }
+            }
+            layer_vectors.push((layer, combined));
             layers_edited += 1;
         }
     }
