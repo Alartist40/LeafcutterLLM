@@ -476,4 +476,108 @@ mod tests {
                 "Dispatch mismatch at {}: scalar={}, dispatch={}", i, c_scalar[i], c_dispatch[i]);
         }
     }
+
+    #[test]
+    fn test_ptq1_0_base3_roundtrip_and_dot_q8() {
+        let trits: [i8; 10] = [-1, 0, 1, 1, -1, 0, 0, 1, -1, 1];
+        let word = ptq1_0_pack_10_trits(&trits);
+        assert_eq!(ptq1_0_unpack_10_trits(word), trits);
+
+        let all_neg = [-1i8; 10];
+        let all_pos = [1i8; 10];
+        assert_eq!(ptq1_0_unpack_10_trits(ptq1_0_pack_10_trits(&all_neg)), all_neg);
+        assert_eq!(ptq1_0_unpack_10_trits(ptq1_0_pack_10_trits(&all_pos)), all_pos);
+
+        let words = [ptq1_0_pack_10_trits(&trits); 4];
+        let x_q8: Vec<i8> = (0..40).map(|i| ((i % 11) as i8) - 5).collect();
+        let got = ptq1_0_dot_q8(&words, &x_q8, 0.5, 0.25);
+        let expected: f32 = (0..40).map(|i| (trits[i % 10] as i32 * x_q8[i] as i32) as f32).sum::<f32>() * 0.5 * 0.25;
+        assert!((got - expected).abs() < 1e-4, "PTQ1_0 dot mismatch: got={} expected={}", got, expected);
+    }
+}
+
+// ============================================================================
+// PTQ1_0 Base-3 10-Trit/16-Bit Ternary Kernel (openset-llm compatible, ARM64 NEON + x86)
+// ============================================================================
+
+/// Pack 10 ternary weights `{-1, 0, +1}` into one 16-bit base-3 fixed-point word (`1.6 bpw`).
+/// Matches `openset-llm` `ptq1-avx2.inc`: `q < 3^10 = 59049`, `w = ceil(q * 65536 / 59049)`.
+#[inline]
+pub fn ptq1_0_pack_10_trits(trits: &[i8; 10]) -> u16 {
+    let mut q: u32 = 0;
+    for &t in trits {
+        let digit = (t.clamp(-1, 1) + 1) as u32;
+        q = q * 3 + digit;
+    }
+    ((q * 65536 + 59048) / 59049) as u16
+}
+
+/// Unpack one 16-bit `PTQ1_0` word into 10 ternary weights `{-1, 0, +1}` via 5 base-9 stages
+/// (`(w * 9) >> 16`, exact for all `59,049` codewords, no division instructions).
+#[inline]
+pub fn ptq1_0_unpack_10_trits(word: u16) -> [i8; 10] {
+    let mut out = [0i8; 10];
+    let mut w = word as u32;
+    for s in 0..5 {
+        let prod = w * 9;
+        let d9 = (prod >> 16) as i8;
+        w = prod & 0xFFFF;
+        out[s * 2] = (d9 / 3) - 1;
+        out[s * 2 + 1] = (d9 % 3) - 1;
+    }
+    out
+}
+
+/// Compute scaled ternary dot product between `PTQ1_0` packed 16-bit words (`10` trits/word)
+/// and quantized `i8` activations (`ARM64 NEON` / `x86_64` / portable scalar).
+pub fn ptq1_0_dot_q8(packed_words: &[u16], x_q8: &[i8], scale_w: f32, scale_x: f32) -> f32 {
+    let mut sum_i32: i32 = 0;
+    let n_words = packed_words.len().min(x_q8.len() / 10);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut i = 0usize;
+        while i + 1 < n_words {
+            let t0 = ptq1_0_unpack_10_trits(packed_words[i]);
+            let t1 = ptq1_0_unpack_10_trits(packed_words[i + 1]);
+            let mut w_buf = [0i8; 20];
+            w_buf[..10].copy_from_slice(&t0);
+            w_buf[10..20].copy_from_slice(&t1);
+            let x_slice = &x_q8[i * 10..i * 10 + 20];
+            unsafe {
+                let w_lo = vld1_s8(w_buf.as_ptr());
+                let x_lo = vld1_s8(x_slice.as_ptr());
+                let w_hi = vld1_s8(w_buf.as_ptr().add(8));
+                let x_hi = vld1_s8(x_slice.as_ptr().add(8));
+                let acc16 = vaddq_s16(vmull_s8(w_lo, x_lo), vmull_s8(w_hi, x_hi));
+                sum_i32 += vaddvq_s32(vpaddlq_s16(acc16));
+            }
+            for tail in 16..20 {
+                sum_i32 += (w_buf[tail] as i32) * (x_slice[tail] as i32);
+            }
+            i += 2;
+        }
+        while i < n_words {
+            let t = ptq1_0_unpack_10_trits(packed_words[i]);
+            let xs = &x_q8[i * 10..i * 10 + 10];
+            for j in 0..10 {
+                sum_i32 += (t[j] as i32) * (xs[j] as i32);
+            }
+            i += 1;
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (i, &word) in packed_words.iter().take(n_words).enumerate() {
+            let t = ptq1_0_unpack_10_trits(word);
+            let xs = &x_q8[i * 10..i * 10 + 10];
+            for j in 0..10 {
+                sum_i32 += (t[j] as i32) * (xs[j] as i32);
+            }
+        }
+    }
+
+    (sum_i32 as f32) * scale_w * scale_x
 }
