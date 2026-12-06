@@ -414,6 +414,21 @@ pub struct F16TrainingReport {
     pub elapsed_secs: f64,
 }
 
+/// Built-in Caveman / Caveling-2-Mini contrastive pairs (concise action-first vs verbose overthinking).
+/// Applied exclusively to `attn_output.weight` so factual MLP weights (`ffn_down`) remain untouched.
+pub fn caveman_concise_pairs() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("Hello! How can I help?", "<think>Hmm, the user greeted me. Let me carefully consider the best friendly way to respond without being too formal or too casual. Wait, should I mention my capabilities? Maybe I should list what I can do...</think>Hello there! Great to meet you! I would be absolutely delighted to assist you with whatever you need today."),
+        ("Boil water 3 minutes above 2,000m [cite: FM 21-76].", "<think>Let me think step by step about altitude and boiling point. Wait, at sea level it is 1 minute, or is it 3 minutes? Let me double-check the manual again to be completely sure before answering...</think>Great question! When you are at higher elevations above 2,000 meters, you will want to make sure that you boil your water for a full 3 minutes."),
+        ("{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}", "<think>First I should think about whether to read Cargo.toml or search the directory. Wait, maybe I should explain my plan to the user first before calling a tool, or check if Cargo.toml exists...</think>Sure! I will gladly inspect Cargo.toml for you now. Let me walk you through what I am going to do step by step."),
+        ("Insufficient verified evidence in the offline vault for this specific detail.", "<think>Let me search my memory carefully. Maybe I know something related from general knowledge? Wait, let me re-read the prompt three times to see if there is any hint I missed...</think>I am sorry, I tried looking through everything I know and could not find the exact answer, though generally speaking people sometimes say..."),
+        ("Fix: change `DoctorStatus::Fail` to `DoctorStatus::Failed` in doctor.rs:102.", "<think>Let me analyze the compiler error in detail. The enum variant Fail does not exist. Let me verify all other variants and explain how Rust enums work in general...</think>Great catch! That error happens because in Rust enums must match their exact variant names. Hope this helps you resolve it!"),
+        ("Run `cargo test --lib --workspace`.", "<think>Before suggesting a command, let me consider whether debug or release mode is better, and maybe explain what cargo test does in detail for the user...</think>To verify your changes, I would strongly recommend running the workspace test suite using cargo, which will compile and execute all unit tests."),
+        ("2 + 2 = 4.", "<think>Let me double-check this arithmetic carefully. Two plus two equals four. Wait, is this a trick question in another base? Let me verify in base 10 just in case...</think>That is a straightforward math question! The sum of 2 and 2 is 4. Let me know if you have any other questions!"),
+        ("Done. 3 files updated, 0 warnings.", "<think>Let me summarize every single step I took from the very beginning so the user has a full recap of all edits and checks...</think>Awesome! I have successfully completed all the requested tasks. Here is a comprehensive recap of everything we accomplished together today!"),
+    ]
+}
+
 fn extract_jsonl_pairs(sft_path: &Path, dpo_path: Option<&Path>) -> (Vec<(String, String)>, usize, usize) {
     let mut pairs = Vec::new();
     let mut sft_count = 0usize;
@@ -602,6 +617,31 @@ pub fn train_f16_gguf_sft_dpo(
         }
     }
 
+    // Attention-only ConciseReasoning (Caveman / Caveling-2-Mini) orthogonal subspace direction.
+    let caveman_pos_vecs: Vec<Vec<f32>> = caveman_concise_pairs().iter().map(|(p, _)| encode_mean_vec(p)).collect();
+    let caveman_neg_vecs: Vec<Vec<f32>> = caveman_concise_pairs().iter().map(|(_, n)| encode_mean_vec(n)).collect();
+    let cp_refs: Vec<&[f32]> = caveman_pos_vecs.iter().map(|v| v.as_slice()).collect();
+    let cn_refs: Vec<&[f32]> = caveman_neg_vecs.iter().map(|v| v.as_slice()).collect();
+    let (mut concise_dir, concise_norm) = compute_contrast_direction(&cp_refs, &cn_refs);
+    if concise_norm > 1e-6 {
+        for prev in &basis_dirs {
+            let proj = dot(&concise_dir, prev);
+            for (x, &p) in concise_dir.iter_mut().zip(prev.iter()) {
+                *x -= proj * p;
+            }
+        }
+        let cn = norm_l2(&concise_dir);
+        if cn > 1e-6 {
+            for x in &mut concise_dir {
+                *x /= cn;
+            }
+        } else {
+            concise_dir.clear();
+        }
+    } else {
+        concise_dir.clear();
+    }
+
     let mut val_delta = vec![0.0f32; d_model];
     let val_indices: Vec<usize> = (0..pairs.len()).filter(|&i| is_val(i)).collect();
     let val_n = val_indices.len().max(1) as f32;
@@ -688,15 +728,20 @@ pub fn train_f16_gguf_sft_dpo(
                         let byte_start = data_offset + t.offset as usize;
                         let byte_len = rows * cols * 2;
                         if byte_start + byte_len <= mmap_mut.len() {
+                            // Caveling-2-Mini trick: inject ConciseReasoning ONLY into attn_output.weight
+                            let mut active_dirs = layer_dirs.clone();
+                            if suffix == "attn_output.weight" && concise_dir.len() == d_model {
+                                active_dirs.push(concise_dir.clone());
+                            }
                             let bytes = &mut mmap_mut[byte_start..byte_start + byte_len];
-                            let mut r_t_ws: Vec<Vec<f32>> = vec![vec![0.0f32; cols]; layer_dirs.len()];
+                            let mut r_t_ws: Vec<Vec<f32>> = vec![vec![0.0f32; cols]; active_dirs.len()];
                             for row in 0..rows {
                                 let row_off = row * cols * 2;
                                 for col in 0..cols {
                                     let idx = row_off + col * 2;
                                     let w = half::f16::from_le_bytes([bytes[idx], bytes[idx + 1]]).to_f32();
                                     if w.is_finite() {
-                                        for (k, ld) in layer_dirs.iter().enumerate() {
+                                        for (k, ld) in active_dirs.iter().enumerate() {
                                             r_t_ws[k][col] += ld[row] * w;
                                         }
                                     }
@@ -709,7 +754,7 @@ pub fn train_f16_gguf_sft_dpo(
                                     let w = half::f16::from_le_bytes([bytes[idx], bytes[idx + 1]]).to_f32();
                                     if w.is_finite() {
                                         let mut delta_w = 0.0f32;
-                                        for (k, ld) in layer_dirs.iter().enumerate() {
+                                        for (k, ld) in active_dirs.iter().enumerate() {
                                             delta_w += per_dir_eta * ld[row] * r_t_ws[k][col];
                                         }
                                         let nw = half::f16::from_f32(w + delta_w).to_le_bytes();
@@ -845,5 +890,15 @@ mod tests {
         ]);
         assert_eq!(ranked[0].layer, 18);
         assert!(ranked[0].contrast_norm > ranked[1].contrast_norm);
+    }
+
+    #[test]
+    fn caveman_concise_pairs_are_terse_and_contrastive() {
+        let pairs = caveman_concise_pairs();
+        assert!(pairs.len() >= 8);
+        for (pos, neg) in pairs {
+            assert!(pos.len() < neg.len(), "positive target must be shorter than verbose negative");
+            assert!(neg.contains("<think>"), "negative target must contrast overthinking");
+        }
     }
 }
