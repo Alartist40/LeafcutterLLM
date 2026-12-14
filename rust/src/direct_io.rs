@@ -5,7 +5,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 4 KiB sector alignment required by Linux `O_DIRECT`.
 pub const DIRECT_ALIGN: u64 = 4096;
@@ -60,6 +60,7 @@ pub fn coalesce_ranges(mut ranges: Vec<ByteRange>, max_gap: u64) -> Vec<Coalesce
 
 /// Uncached positional file reader (`O_DIRECT` on Linux with automatic page-cache fallback).
 pub struct DirectStreamReader {
+    path: PathBuf,
     file: File,
     #[allow(dead_code)]
     direct_mode: bool,
@@ -72,24 +73,30 @@ impl DirectStreamReader {
             use std::os::unix::fs::OpenOptionsExt;
             const O_DIRECT_FLAG: i32 = 0o040000;
             if let Ok(file) = OpenOptions::new().read(true).custom_flags(O_DIRECT_FLAG).open(path) {
-                return Ok(Self { file, direct_mode: true });
+                return Ok(Self { path: path.to_path_buf(), file, direct_mode: true });
             }
         }
         let file = OpenOptions::new().read(true).open(path)?;
-        Ok(Self { file, direct_mode: false })
+        Ok(Self { path: path.to_path_buf(), file, direct_mode: false })
     }
 
     /// Read a coalesced span and scatter into per-range output buffers without polluting OS page cache.
     pub fn read_coalesced(&mut self, span: &CoalescedSpan) -> io::Result<Vec<Vec<u8>>> {
+        let min_needed = span
+            .members
+            .iter()
+            .map(|m| (m.offset - span.aligned_offset) as usize + m.len)
+            .max()
+            .unwrap_or(0);
         let mut aligned_buf = vec![0u8; span.aligned_len];
-        let ok = self.read_exact_at(span.aligned_offset, &mut aligned_buf);
-        if ok.is_err() && self.direct_mode {
-            // Filesystem or buffer alignment rejected O_DIRECT; fall back cleanly to buffered read.
+        let res = self.read_up_to_at(span.aligned_offset, min_needed, &mut aligned_buf);
+        if res.is_err() && self.direct_mode {
+            // Filesystem or buffer alignment rejected O_DIRECT; reopen buffered and retry.
             self.direct_mode = false;
-            self.file.seek(SeekFrom::Start(span.aligned_offset))?;
-            self.file.read_exact(&mut aligned_buf)?;
+            self.file = OpenOptions::new().read(true).open(&self.path)?;
+            self.read_up_to_at(span.aligned_offset, min_needed, &mut aligned_buf)?;
         } else {
-            ok?;
+            res?;
         }
         let mut results = Vec::with_capacity(span.members.len());
         for m in &span.members {
@@ -99,15 +106,18 @@ impl DirectStreamReader {
         Ok(results)
     }
 
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    fn read_up_to_at(&mut self, offset: u64, min_needed: usize, buf: &mut [u8]) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(offset))?;
         let mut filled = 0usize;
         while filled < buf.len() {
             let n = self.file.read(&mut buf[filled..])?;
             if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF during direct stream read"));
+                break;
             }
             filled += n;
+        }
+        if filled < min_needed {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF during direct stream read"));
         }
         Ok(())
     }

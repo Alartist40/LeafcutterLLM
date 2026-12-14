@@ -4,14 +4,14 @@
 //! honest hit-rate accounting (separating prefetch reads from true cache hits).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
+use crate::direct_io::{coalesce_ranges, ByteRange, DirectStreamReader, COALESCE_GAP_BYTES};
 
 pub type ExpertKey = (usize, usize);
 
 pub struct ExpertStreamer {
-    file: File,
+    reader: DirectStreamReader,
     max_cached: usize,
     cache: HashMap<ExpertKey, Vec<u8>>,
     lru: VecDeque<ExpertKey>,
@@ -27,7 +27,7 @@ pub struct ExpertStreamer {
 impl ExpertStreamer {
     pub fn open<P: AsRef<Path>>(path: P, max_cached: usize) -> io::Result<Self> {
         Ok(Self {
-            file: File::open(path)?,
+            reader: DirectStreamReader::open(path.as_ref())?,
             max_cached: max_cached.max(1),
             cache: HashMap::new(),
             lru: VecDeque::new(),
@@ -58,11 +58,43 @@ impl ExpertStreamer {
     }
 
     fn read_slice(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; len];
-        self.file.read_exact(&mut buf)?;
+        let spans = coalesce_ranges(vec![ByteRange { offset, len }], COALESCE_GAP_BYTES);
+        let mut chunks = self.reader.read_coalesced(&spans[0])?;
         self.bytes_read += len as u64;
-        Ok(buf)
+        Ok(chunks.pop().unwrap_or_default())
+    }
+
+    /// Coalesced L+1 lookahead prefetch: merges adjacent cold expert slices within 128 KiB
+    /// into sequential `O_DIRECT` NVMe reads without polluting OS page cache.
+    pub fn prefetch_batch(&mut self, batch: &[(usize, usize, u64, usize)]) -> io::Result<usize> {
+        let missing: Vec<_> = batch
+            .iter()
+            .filter(|(l, e, _, len)| *len > 0 && !self.cache.contains_key(&(*l, *e)))
+            .copied()
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let ranges: Vec<ByteRange> = missing.iter().map(|(_, _, off, len)| ByteRange { offset: *off, len: *len }).collect();
+        let spans = coalesce_ranges(ranges, COALESCE_GAP_BYTES);
+        let mut fetched = 0usize;
+        for span in spans {
+            let chunks = self.reader.read_coalesced(&span)?;
+            for (member, buf) in span.members.iter().zip(chunks.into_iter()) {
+                if let Some((l, e, _, _)) = missing.iter().find(|(_, _, off, len)| *off == member.offset && *len == member.len) {
+                    let key = (*l, *e);
+                    if self.cache.len() >= self.max_cached && !self.evict_one() {
+                        continue;
+                    }
+                    self.bytes_read += buf.len() as u64;
+                    self.cache.insert(key, buf);
+                    self.lru.push_back(key);
+                    self.prefetch_reads += 1;
+                    fetched += 1;
+                }
+            }
+        }
+        Ok(fetched)
     }
 
     /// Stream only `(layer, expert_id)` from `[offset .. offset + len]` on disk.
@@ -154,6 +186,7 @@ impl ExpertStreamer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
 
     #[test]
