@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod cache;
 pub mod config;
 pub mod detect;
+pub mod direct_io;
 
 /// Deterministic-mode controls (kimi-k3-in-c "determinism contract"):
 /// `LEAFCUTTER_DETERMINISTIC=1` forces serial, f64-accumulated dot products
