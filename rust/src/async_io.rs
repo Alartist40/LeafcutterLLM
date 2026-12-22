@@ -4,9 +4,11 @@
 //! Bypasses Linux page-cache pollution and double-buffers weights between NVMe and RAM.
 
 use std::fs::File;
-use std::os::unix::io::{AsRawFd, RawFd};
 use std::io::Result;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::{AsRawFd, RawFd};
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Default)]
 struct IoUringParams {
@@ -40,6 +42,7 @@ pub struct IoUringSqe {
     pub pad2: [u64; 2],
 }
 
+#[cfg(target_os = "linux")]
 pub struct AsyncWeightPrefetcher {
     ring_fd: RawFd,
     sq_ptr: *mut u8,
@@ -52,8 +55,10 @@ pub struct AsyncWeightPrefetcher {
     _entries: u32,
 }
 
+#[cfg(target_os = "linux")]
 unsafe impl Send for AsyncWeightPrefetcher {}
 
+#[cfg(target_os = "linux")]
 impl AsyncWeightPrefetcher {
     pub fn new(entries: u32) -> Result<Self> {
         let mut params = IoUringParams::default();
@@ -124,6 +129,7 @@ impl AsyncWeightPrefetcher {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for AsyncWeightPrefetcher {
     fn drop(&mut self) {
         unsafe {
@@ -140,7 +146,37 @@ impl Drop for AsyncWeightPrefetcher {
     }
 }
 
-#[cfg(test)]
+/// Portable stub for non-Linux targets (macOS / Windows) without `io_uring`.
+#[cfg(not(target_os = "linux"))]
+pub struct AsyncWeightPrefetcher;
+
+#[cfg(not(target_os = "linux"))]
+impl AsyncWeightPrefetcher {
+    pub fn new(_entries: u32) -> Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "io_uring is only available on Linux",
+        ))
+    }
+
+    pub fn prep_read(&mut self, _fd: i32, _dst: &mut [u8], _offset: u64) -> Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "io_uring is only available on Linux",
+        ))
+    }
+
+    pub fn submit_and_wait(&mut self, _to_wait: u32) -> Result<i32> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "io_uring is only available on Linux",
+        ))
+    }
+
+    pub fn advise_random(_file: &File) {}
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::io::Write;

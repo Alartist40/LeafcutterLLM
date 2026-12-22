@@ -12,8 +12,24 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+
+#[inline]
+fn read_exact_at_compat(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut f = file.try_clone()?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)
+    }
+}
 
 /// Generic weight provider trait.
 ///
@@ -231,7 +247,7 @@ impl Shards {
         let nbytes = count * bytes_per_elem;
 
         let mut buf = vec![0u8; nbytes];
-        file.read_exact_at(&mut buf, byte_offset as u64)
+        read_exact_at_compat(file, &mut buf, byte_offset as u64)
             .map_err(|e| format!("pread: {e}"))?;
 
         dequant_slice(&buf, meta.dtype, count)
@@ -247,7 +263,7 @@ impl Shards {
 
         let file = &self.files[file_idx];
         let mut buf = vec![0u8; meta.nbytes as usize];
-        file.read_exact_at(&mut buf, meta.offset)
+        read_exact_at_compat(file, &mut buf, meta.offset)
             .map_err(|e| format!("pread: {e}"))?;
 
         // Dequantize to f32 based on dtype.
