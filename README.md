@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="leafcutter-logo.jpeg" width="280" alt="LeafcutterLLM Logo" />
+  <img src="leafcutter-logo.jpeg" width="520" alt="LeafcutterLLM Logo" />
 </p>
 
 # 🌿 LeafcutterLLM
