@@ -97,6 +97,8 @@ impl GgufTokenizer {
             "<|end_of_text|>",
             "<|eot_id|>",
             "<|im_end|>",
+            "<｜hy_place▁holder▁no▁2｜>",
+            "<｜hy_end▁of▁sentence｜>",
             "[EOS]",
         ]
         .iter()
@@ -134,6 +136,35 @@ impl GgufTokenizer {
         }
 
         if text.is_empty() {
+            return tokens;
+        }
+
+        // Step 0: Split raw input around non-ASCII special markers like `<｜...｜>`
+        // (Hunyuan / DeepSeek fullwidth-bar tokens) BEFORE byte-to-unicode mapping,
+        // because byte mapping turns `｜` (UTF-8 EF BC 9C) into 3 mapped chars that
+        // would no longer match the literal `<｜...｜>` entry in `token_to_id`.
+        if text.contains("<｜") {
+            let mut rem = text;
+            while let Some(s) = rem.find("<｜") {
+                if let Some(rel_end) = rem[s..].find("｜>") {
+                    let e = s + rel_end + "｜>".len();
+                    let marker = &rem[s..e];
+                    if let Some(&id) = self.token_to_id.get(marker) {
+                        if s > 0 {
+                            tokens.extend(self.encode(&rem[..s], false));
+                        }
+                        tokens.push(id);
+                        rem = &rem[e..];
+                        continue;
+                    }
+                }
+                // Not a recognized special marker — encode up through `<｜` normally
+                tokens.extend(self.encode(&rem[..s + "<｜".len()], false));
+                rem = &rem[s + "<｜".len()..];
+            }
+            if !rem.is_empty() {
+                tokens.extend(self.encode(rem, false));
+            }
             return tokens;
         }
 

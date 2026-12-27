@@ -363,6 +363,9 @@ impl LlamaContext {
             };
         }
 
+        generated
+    }
+
     /// Streaming text generation autoregressively from a prompt.
     pub fn generate_stream<F>(
         &mut self,

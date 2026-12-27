@@ -1671,6 +1671,9 @@ impl Engine {
         let has_qwen = tok.as_ref()
             .map(|t| t.token_to_id.contains_key("<|im_start|>"))
             .unwrap_or(false);
+        let has_hunyuan = tok.as_ref()
+            .map(|t| t.token_to_id.contains_key("<｜hy_User｜>"))
+            .unwrap_or(false);
 
         if has_llama3 {
             format!(
@@ -1684,6 +1687,15 @@ impl Engine {
                 "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
                 system, user
             )
+        } else if has_hunyuan {
+            if system.trim().is_empty() {
+                format!("<｜hy_begin▁of▁sentence｜><｜hy_User｜>{}<｜hy_Assistant｜>", user)
+            } else {
+                format!(
+                    "<｜hy_begin▁of▁sentence｜>{}<｜hy_place▁holder▁no▁3｜><｜hy_User｜>{}<｜hy_Assistant｜>",
+                    system, user
+                )
+            }
         } else {
             // Plain text fallback (used for Ornith 1.0 9B which ships
             // a custom non-ChatML tokenizer).  Pass through verbatim.

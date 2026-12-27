@@ -31,6 +31,8 @@ pub enum ModelArchitecture {
     ChatGLM,
     MiniMax,
     MPT,
+    HunyuanDense,
+    Haru,
     Unknown,
 }
 
@@ -61,6 +63,8 @@ impl ModelArchitecture {
                 "chatglm" | "glm" => ModelArchitecture::ChatGLM,
                 "minimax" => ModelArchitecture::MiniMax,
                 "mpt" | "bloom" => ModelArchitecture::MPT,
+                "hunyuan-dense" | "hunyuan_dense" => ModelArchitecture::HunyuanDense,
+                "haru" => ModelArchitecture::Haru,
                 _ => {
                     if lower.contains("llama") || lower.contains("alpaca") || lower.contains("vicuna") {
                         ModelArchitecture::Llama
@@ -114,6 +118,8 @@ impl ModelArchitecture {
             ModelArchitecture::ChatGLM => "ChatGLM",
             ModelArchitecture::MiniMax => "MiniMax",
             ModelArchitecture::MPT => "MPT",
+            ModelArchitecture::HunyuanDense => "HunyuanDense",
+            ModelArchitecture::Haru => "Haru (Full-Duplex Speech)",
             ModelArchitecture::Unknown => "Transformer",
         }
     }
@@ -142,6 +148,8 @@ impl ModelArchitecture {
             ModelArchitecture::ChatGLM => "chatglm",
             ModelArchitecture::MiniMax => "minimax",
             ModelArchitecture::MPT => "mpt",
+            ModelArchitecture::HunyuanDense => "hunyuan-dense",
+            ModelArchitecture::Haru => "haru.text",
             ModelArchitecture::Unknown => "llama",
         }
     }
@@ -153,7 +161,10 @@ impl ModelArchitecture {
 
     /// Whether this architecture uses SSM (State Space Model) layers.
     pub fn uses_ssm(self) -> bool {
-        matches!(self, ModelArchitecture::Qwen35 | ModelArchitecture::Qwen36)
+        matches!(
+            self,
+            ModelArchitecture::Qwen35 | ModelArchitecture::Qwen36 | ModelArchitecture::Haru
+        )
     }
 
     /// Whether this architecture uses fused QKV projections.
@@ -279,6 +290,19 @@ impl ModelArchitecture {
                 // Layer-output scale (scalar, Gemma 3+)
                 ("layer_output_scale.weight", "layer_output_scale.weight"),
             ],
+            ModelArchitecture::HunyuanDense => &[
+                ("attn_q.weight", "self_attn.q_proj.weight"),
+                ("attn_k.weight", "self_attn.k_proj.weight"),
+                ("attn_v.weight", "self_attn.v_proj.weight"),
+                ("attn_output.weight", "self_attn.o_proj.weight"),
+                ("attn_q_norm.weight", "attn_q_norm.weight"),
+                ("attn_k_norm.weight", "attn_k_norm.weight"),
+                ("ffn_gate.weight", "mlp.gate_proj.weight"),
+                ("ffn_up.weight", "mlp.up_proj.weight"),
+                ("ffn_down.weight", "mlp.down_proj.weight"),
+                ("attn_norm.weight", "input_layernorm.weight"),
+                ("ffn_norm.weight", "post_attention_layernorm.weight"),
+            ],
             _ => &[
                 ("attn_q.weight", "self_attn.q_proj.weight"),
                 ("attn_k.weight", "self_attn.k_proj.weight"),
@@ -325,6 +349,10 @@ impl ModelArchitecture {
                 "nextn.shared_head.weight",
                 "nextn.enorm.weight",
                 "nextn.hnorm.weight",
+            ],
+            ModelArchitecture::HunyuanDense => &[
+                "attn_q_norm.weight",
+                "attn_k_norm.weight",
             ],
             ModelArchitecture::Llama => &["attn_norm.bias", "ffn_norm.bias"],
             ModelArchitecture::Gemma => &[
