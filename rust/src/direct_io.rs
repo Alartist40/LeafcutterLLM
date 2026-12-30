@@ -103,7 +103,31 @@ impl DirectStreamReader {
             let rel = (m.offset - span.aligned_offset) as usize;
             results.push(aligned_buf[rel..rel + m.len].to_vec());
         }
+        if !self.direct_mode {
+            self.evict_os_page_cache(span.aligned_offset, span.aligned_len);
+        }
         Ok(results)
+    }
+
+    /// Explicitly evict read pages from the OS page cache (`POSIX_FADV_DONTNEED` on Linux)
+    /// when `O_DIRECT` falls back to buffered mode — prevents AirLLM/Colibri/Kotoba shard streaming from swapping.
+    pub fn evict_os_page_cache(&self, offset: u64, len: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    offset as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+        }
     }
 
     fn read_up_to_at(&mut self, offset: u64, min_needed: usize, buf: &mut [u8]) -> io::Result<()> {
@@ -120,6 +144,53 @@ impl DirectStreamReader {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF during direct stream read"));
         }
         Ok(())
+    }
+}
+
+/// Multi-volume SSD/RAM shard streamer inspired by Magnitude `seismic-io` & AirLLM/Colibri.
+/// Streams block ranges across split `.gguf` or `.safetensors` volumes (LLM, UNet, DiT, VAE, TTS, 3D)
+/// with 128 KiB range coalescing and immediate cold-page eviction so oversized multimodal models fit in tight RAM.
+pub struct MultiVolumeShardStreamer {
+    volumes: Vec<DirectStreamReader>,
+    pub total_bytes_streamed: u64,
+    pub coalesced_ops: u64,
+}
+
+impl MultiVolumeShardStreamer {
+    pub fn open_volumes(paths: &[PathBuf]) -> io::Result<Self> {
+        let mut volumes = Vec::with_capacity(paths.len());
+        for p in paths {
+            volumes.push(DirectStreamReader::open(p)?);
+        }
+        Ok(Self {
+            volumes,
+            total_bytes_streamed: 0,
+            coalesced_ops: 0,
+        })
+    }
+
+    pub fn volume_count(&self) -> usize {
+        self.volumes.len()
+    }
+
+    /// Read and coalesce a batch of `(offset, len)` slices from `volume_idx` in minimal NVMe operations.
+    pub fn stream_volume_ranges(
+        &mut self,
+        volume_idx: usize,
+        ranges: Vec<ByteRange>,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        let reader = self.volumes.get_mut(volume_idx).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "shard volume index out of bounds")
+        })?;
+        let spans = coalesce_ranges(ranges, COALESCE_GAP_BYTES);
+        let mut out = Vec::new();
+        for sp in &spans {
+            let mut chunks = reader.read_coalesced(sp)?;
+            self.total_bytes_streamed += chunks.iter().map(|c| c.len() as u64).sum::<u64>();
+            self.coalesced_ops += 1;
+            out.append(&mut chunks);
+        }
+        Ok(out)
     }
 }
 
@@ -159,5 +230,22 @@ mod tests {
         assert_eq!(chunks[0], payload[17..137]);
         assert_eq!(chunks[1], payload[8195..8259]);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn test_multi_volume_shard_streamer_across_volumes() {
+        let p0 = std::env::temp_dir().join("leafcutter_vol0_test.bin");
+        let p1 = std::env::temp_dir().join("leafcutter_vol1_test.bin");
+        std::fs::write(&p0, b"UNET_BLOCK_0_WEIGHTS_PADDING").unwrap();
+        std::fs::write(&p1, b"VAE_DECODER_SHARD_1_WEIGHTS").unwrap();
+        let mut mv = MultiVolumeShardStreamer::open_volumes(&[p0.clone(), p1.clone()]).unwrap();
+        assert_eq!(mv.volume_count(), 2);
+        let c0 = mv.stream_volume_ranges(0, vec![ByteRange { offset: 0, len: 12 }]).unwrap();
+        let c1 = mv.stream_volume_ranges(1, vec![ByteRange { offset: 4, len: 7 }]).unwrap();
+        assert_eq!(c0[0], b"UNET_BLOCK_0");
+        assert_eq!(c1[0], b"DECODER");
+        assert_eq!(mv.coalesced_ops, 2);
+        let _ = std::fs::remove_file(&p0);
+        let _ = std::fs::remove_file(&p1);
     }
 }
