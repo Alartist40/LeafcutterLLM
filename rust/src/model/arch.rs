@@ -33,6 +33,10 @@ pub enum ModelArchitecture {
     MPT,
     HunyuanDense,
     Haru,
+    UnlimitedSvg,
+    QwenImageDiT,
+    IdeogramDiT,
+    Trellis2Flow3D,
     Unknown,
 }
 
@@ -65,6 +69,10 @@ impl ModelArchitecture {
                 "mpt" | "bloom" => ModelArchitecture::MPT,
                 "hunyuan-dense" | "hunyuan_dense" => ModelArchitecture::HunyuanDense,
                 "haru" => ModelArchitecture::Haru,
+                "unlimited_svg" | "unlimitedsvg" | "deepseek_ocr" => ModelArchitecture::UnlimitedSvg,
+                "qwen_image21" | "qwen_image" | "qwen-image" => ModelArchitecture::QwenImageDiT,
+                "ideogram" | "ideogram4" | "ideogram-4.6" => ModelArchitecture::IdeogramDiT,
+                "trellis2" | "sparsestructureflowmodel" => ModelArchitecture::Trellis2Flow3D,
                 _ => {
                     if lower.contains("llama") || lower.contains("alpaca") || lower.contains("vicuna") {
                         ModelArchitecture::Llama
@@ -120,6 +128,10 @@ impl ModelArchitecture {
             ModelArchitecture::MPT => "MPT",
             ModelArchitecture::HunyuanDense => "HunyuanDense",
             ModelArchitecture::Haru => "Haru (Full-Duplex Speech)",
+            ModelArchitecture::UnlimitedSvg => "Unlimited-SVG (DeepSeek-V2 MoE + SAM/CLIP)",
+            ModelArchitecture::QwenImageDiT => "Qwen-Image-2.1 Omni DiT",
+            ModelArchitecture::IdeogramDiT => "Ideogram-4.6 Flow DiT",
+            ModelArchitecture::Trellis2Flow3D => "TRELLIS.2-4B FlowEuler 3D",
             ModelArchitecture::Unknown => "Transformer",
         }
     }
@@ -150,6 +162,10 @@ impl ModelArchitecture {
             ModelArchitecture::MPT => "mpt",
             ModelArchitecture::HunyuanDense => "hunyuan-dense",
             ModelArchitecture::Haru => "haru.text",
+            ModelArchitecture::UnlimitedSvg => "deepseek2",
+            ModelArchitecture::QwenImageDiT => "qwen_image21",
+            ModelArchitecture::IdeogramDiT => "ideogram",
+            ModelArchitecture::Trellis2Flow3D => "trellis2",
             ModelArchitecture::Unknown => "llama",
         }
     }

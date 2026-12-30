@@ -16,6 +16,7 @@ pub mod direct_io;
 /// bit-identical logits regardless of machine or thread count.
 pub mod deterministic;
 pub mod expert_stream;
+pub mod multimodal_stage;
 pub mod neuron_surgery;
 pub mod trunk_cache;
 
