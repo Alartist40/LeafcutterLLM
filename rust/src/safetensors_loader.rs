@@ -127,7 +127,45 @@ pub struct Shards {
 }
 
 impl Shards {
-    /// Return the list of loaded shard file paths.
+    /// Open a single named `.safetensors` file directly (e.g. `TRELLIS.2-4B/ckpts/*.safetensors`).
+    pub fn open_file(path: &Path) -> Result<Self, String> {
+        if !path.is_file() {
+            return Err(format!("safetensors file not found: {}", path.display()));
+        }
+        let mut f = File::open(path).map_err(|e| format!("open {path:?}: {e}"))?;
+        crate::async_io::AsyncWeightPrefetcher::advise_random(&f);
+        let header = read_safetensors_header(&mut f)?;
+        let mut index = HashMap::with_capacity(header.len());
+        for (name, meta) in header {
+            index.insert(name, (0, meta));
+        }
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("checkpoint.safetensors")
+            .to_string();
+        Ok(Self {
+            files: vec![f],
+            paths: vec![fname],
+            index,
+        })
+    }
+
+    /// Advise the OS kernel (`POSIX_FADV_DONTNEED`) to drop cached pages for this shard file.
+    pub fn evict_all_pages(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            for f in &self.files {
+                let len = f.metadata().map(|m| m.len() as libc::off_t).unwrap_or(0);
+                if len > 0 {
+                    unsafe {
+                        let _ = libc::posix_fadvise(f.as_raw_fd(), 0, len, libc::POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+        }
+    }
     pub fn paths(&self) -> &[String] {
         &self.paths
     }

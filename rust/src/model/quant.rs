@@ -273,7 +273,11 @@ impl QuantType {
             QuantType::BF16 |
             QuantType::Q4_0 |
             QuantType::Q4_1 |
+            QuantType::Q5_0 |
+            QuantType::Q5_1 |
             QuantType::Q8_0 |
+            QuantType::Q2_K |
+            QuantType::Q3_K |
             QuantType::Q4_K |
             QuantType::Q5_K |
             QuantType::Q6_K |

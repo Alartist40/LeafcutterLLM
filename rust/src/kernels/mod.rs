@@ -77,6 +77,51 @@ pub fn dequantize_q4_1(data: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Dequantize Q5_0 blocks to f32 (ggml `dequantize_row_q5_0`: 22 bytes per 32 elements).
+/// Layout: `d` (f16, 2B), `qh` (u32, 4B: 32 high bits), `qs` (16B: 32 low nibbles).
+pub fn dequantize_q5_0(data: &[u8], out: &mut [f32]) {
+    let block_size = 32;
+    let group_size = 22;
+    let num_blocks = out.len() / block_size;
+    for i in 0..num_blocks {
+        let block = &data[i * group_size..(i + 1) * group_size];
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+        for j in 0..16 {
+            let qs = block[6 + j];
+            let xh0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as u8;
+            let x0 = ((qs & 0x0F) | xh0) as i32 - 16;
+            let x1 = ((qs >> 4) | xh1) as i32 - 16;
+            out[i * block_size + j] = x0 as f32 * d;
+            out[i * block_size + j + 16] = x1 as f32 * d;
+        }
+    }
+}
+
+/// Dequantize Q5_1 blocks to f32 (ggml `dequantize_row_q5_1`: 24 bytes per 32 elements).
+/// Layout: `d` (f16, 2B), `m` (f16, 2B), `qh` (u32, 4B: 32 high bits), `qs` (16B: 32 low nibbles).
+pub fn dequantize_q5_1(data: &[u8], out: &mut [f32]) {
+    let block_size = 32;
+    let group_size = 24;
+    let num_blocks = out.len() / block_size;
+    for i in 0..num_blocks {
+        let block = &data[i * group_size..(i + 1) * group_size];
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let m = f16::from_le_bytes([block[2], block[3]]).to_f32();
+        let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        for j in 0..16 {
+            let qs = block[8 + j];
+            let xh0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as u8;
+            let x0 = ((qs & 0x0F) | xh0) as f32;
+            let x1 = ((qs >> 4) | xh1) as f32;
+            out[i * block_size + j] = x0 * d + m;
+            out[i * block_size + j + 16] = x1 * d + m;
+        }
+    }
+}
+
 /// Dequantize BF16 elements to f32
 pub fn dequantize_bf16(data: &[u8], out: &mut [f32]) {
     let count = out.len();
@@ -99,6 +144,121 @@ pub fn dequantize_q8_0(data: &[u8], out: &mut [f32]) {
 
         for j in 0..32 {
             out[i * block_size + j] = (block[2 + j] as i8) as f32 * scale;
+        }
+    }
+}
+
+/// Dequantize Q2_K blocks (84 bytes per 256 elements) to f32 (ggml `dequantize_row_q2_K`).
+/// Layout: `scales[16]` (4-bit scale | 4-bit min), `qs[64]` (2-bit quants), `d` (f16), `dmin` (f16).
+pub fn dequantize_q2_k(data: &[u8], out: &mut [f32]) {
+    let bytes_per_block = 84;
+    let num_blocks = out.len() / QK_K;
+
+    for i in 0..num_blocks {
+        let block = &data[i * bytes_per_block..(i + 1) * bytes_per_block];
+        let scales = &block[0..16];
+        let qs = &block[16..80];
+        let d = f16::from_le_bytes([block[80], block[81]]).to_f32();
+        let min = f16::from_le_bytes([block[82], block[83]]).to_f32();
+
+        let mut is = 0usize;
+        let mut q_off = 0usize;
+        let mut y_off = i * QK_K;
+
+        for _n in 0..(QK_K / 128) {
+            let mut shift = 0u8;
+            for _j in 0..4 {
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0F) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for l in 0..16 {
+                    out[y_off + l] = dl * ((qs[q_off + l] >> shift) & 3) as f32 - ml;
+                }
+                y_off += 16;
+
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0F) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for l in 0..16 {
+                    out[y_off + l] = dl * ((qs[q_off + 16 + l] >> shift) & 3) as f32 - ml;
+                }
+                y_off += 16;
+                shift += 2;
+            }
+            q_off += 32;
+        }
+    }
+}
+
+/// Dequantize Q3_K blocks (110 bytes per 256 elements) to f32 (ggml `dequantize_row_q3_K`).
+/// Layout: `hmask[32]`, `qs[64]`, `scales[12]`, `d` (f16).
+pub fn dequantize_q3_k(data: &[u8], out: &mut [f32]) {
+    let bytes_per_block = 110;
+    let num_blocks = out.len() / QK_K;
+    const KMASK1: u32 = 0x03030303;
+    const KMASK2: u32 = 0x0f0f0f0f;
+
+    for i in 0..num_blocks {
+        let block = &data[i * bytes_per_block..(i + 1) * bytes_per_block];
+        let hm = &block[0..32];
+        let qs = &block[32..96];
+        let sc_raw = &block[96..108];
+        let d_all = f16::from_le_bytes([block[108], block[109]]).to_f32();
+
+        let mut aux = [0u32; 4];
+        for k in 0..3 {
+            aux[k] = u32::from_le_bytes([
+                sc_raw[k * 4],
+                sc_raw[k * 4 + 1],
+                sc_raw[k * 4 + 2],
+                sc_raw[k * 4 + 3],
+            ]);
+        }
+        let tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+        aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+        aux[0] = (aux[0] & KMASK2) | (((tmp >> 0) & KMASK1) << 4);
+        aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+        let mut scales = [0i8; 16];
+        for k in 0..4 {
+            let b = aux[k].to_le_bytes();
+            for m in 0..4 {
+                scales[k * 4 + m] = b[m] as i8;
+            }
+        }
+
+        let mut y_off = i * QK_K;
+        let mut q_off = 0usize;
+        let mut is = 0usize;
+        let mut m_bit = 1u8;
+
+        for _n in 0..(QK_K / 128) {
+            let mut shift = 0u8;
+            for _j in 0..4 {
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let hi = if (hm[l] & m_bit) != 0 { 0i8 } else { 4i8 };
+                    let qv = (((qs[q_off + l] >> shift) & 3) as i8) - hi;
+                    out[y_off + l] = dl * qv as f32;
+                }
+                y_off += 16;
+
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let hi = if (hm[16 + l] & m_bit) != 0 { 0i8 } else { 4i8 };
+                    let qv = (((qs[q_off + 16 + l] >> shift) & 3) as i8) - hi;
+                    out[y_off + l] = dl * qv as f32;
+                }
+                y_off += 16;
+
+                shift += 2;
+                m_bit = m_bit.wrapping_shl(1);
+            }
+            q_off += 32;
         }
     }
 }

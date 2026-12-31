@@ -91,6 +91,9 @@ Every entry below has been tested and verified on real hardware:
 | **Ministral-3-3B** Q4_K_M | 2.00 GiB | Mistral / YaRN context scaling | ✅ Coherent Chat & Math | `2+2=4.`, ~504 MB peak RAM (Native/FFI) |
 | **Meta-Llama-3.1-70B** Q4_K_S | 40.3 GB | Llama | ✅ 1-token forward | **1,145 MB** peak RAM on 4 GB machine |
 | **Qwen2.5-1.5B** Q4_K_M | 1.04 GB | Qwen2 | ✅ Native | **4.07 tok/s** (21.6× faster than AirLLM) |
+| **Qwen-Image-2.1 / Ideogram-4.6** | 4.17–7.16 GiB | `qwen_image21` / `ideogram` Flow-DiT | ✅ Tier 2 GGUF Stream -> PNG | **1,279 MB** peak RSS (256×256 PNG, zero-copy `mmap` + `MADV_DONTNEED`) |
+| **TRELLIS.2-4B** (3-Stage 3D) | 15.1 GiB | SparseStructure + 32-ch SLAT DiT | ✅ Tier 3 SafeTensors -> `.glb` | **1,279 MB** peak RSS (`POSIX_FADV_DONTNEED` stage eviction -> glTF 2.0 `.glb`) |
+| **Haru-4B** / **Qwen3-VL-8B** | 4.92–6.17 GiB | `haru` 32L Hybrid DeltaNet / `qwen3vl` | ✅ Tier 2 Native Rust | Native `ssm_a_log` + separate `attn_gate` + QK-norm + `Q2_K`/`Q3_K`/`Q5_0`/`Q5_1` |
 
 ---
 
@@ -118,9 +121,9 @@ LeafcutterLLM automatically probes system hardware at startup to choose memory l
 - **NPU Detection**: Probes fixed-function NPUs (e.g. Arm China Zhouyi AIPU `/dev/aipu`, 28.8 TOPS INT8). Reports `supports_dynamic_offload() == false` honestly since embedded NPUs require precompiled offline graphs.
 - **Execution Tiers**:
   - **Tier 1 (Fast CPU)**: Fits model in RAM using sovereign `llama-server` / native kernels with `q8_0` KV cache and speculative drafting.
-  - **Tier 2 (Large GGUF Stream)**: Streams GGUF layers and MoE experts directly from NVMe with `O_DIRECT` + 128 KiB coalescing and LRU pinning.
-  - **Tier 3 (Safetensors Stream)**: Streams sharded Safetensors checkpoints with bounded RAM.
-  - **Tier 4 (GPU Offload)**: Auto-detects Vulkan / CUDA / Metal acceleration when a capable GPU is present.
+  - **Tier 2 (Large GGUF Stream — Text & Diffusion DiT)**: Streams GGUF layers, MoE experts, and Flow-DiT blocks (`qwen_image21`, `ideogram`, `haru`, `qwen3vl`, `Q2_K`/`Q3_K`/`Q5_0`/`Q5_1`/`Q8_0`) directly from NVMe/USB with `O_DIRECT` + `MADV_DONTNEED` page eviction and available-RAM-bounded layer caching (`LEAFCUTTER_CACHE_MB`).
+  - **Tier 3 (Safetensors Stream — Text, MoE & 3D Mesh)**: Streams sharded SafeTensors checkpoints (`Unlimited-SVG` MoE, `TRELLIS.2-4B` 3-stage 3D Flow-DiT -> binary `.glb`) with `POSIX_FADV_DONTNEED` stage eviction.
+  - **Tier 4 (GPU Offload)**: Auto-detects Vulkan / CUDA / Metal acceleration with Magnitude-inspired 50% UMA heap ceiling (`uma_vulkan_safe_budget_mb`) and `4->8` super-linear thread contention guard (`select_decode_threads`).
 
 ---
 

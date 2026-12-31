@@ -12,6 +12,7 @@ use super::gguf::{GGUFile, GGUFValue};
 pub enum ModelArchitecture {
     Llama,
     Qwen2,
+    Qwen3Vl,
     Qwen35,
     Qwen36,
     Mistral,
@@ -48,6 +49,7 @@ impl ModelArchitecture {
             match lower.as_str() {
                 "llama" => ModelArchitecture::Llama,
                 "qwen" | "qwen2" | "qwen3" => ModelArchitecture::Qwen2,
+                "qwen3vl" | "qwen2vl" | "qwen2_5_vl" => ModelArchitecture::Qwen3Vl,
                 "qwen35" => ModelArchitecture::Qwen35,
                 "qwen35moe" | "qwen36" | "ornith" => ModelArchitecture::Qwen36,
                 "mistral" | "mistral3" | "ministral" => ModelArchitecture::Mistral,
@@ -107,6 +109,7 @@ impl ModelArchitecture {
         match self {
             ModelArchitecture::Llama   => "Llama",
             ModelArchitecture::Qwen2   => "Qwen2",
+            ModelArchitecture::Qwen3Vl => "Qwen3-VL (Multimodal)",
             ModelArchitecture::Qwen35  => "Qwen3.5",
             ModelArchitecture::Qwen36  => "Qwen3.6",
             ModelArchitecture::Mistral => "Mistral",
@@ -141,6 +144,7 @@ impl ModelArchitecture {
         match self {
             ModelArchitecture::Llama   => "llama",
             ModelArchitecture::Qwen2   => "qwen2",
+            ModelArchitecture::Qwen3Vl => "qwen3vl",
             ModelArchitecture::Qwen35  => "qwen35",
             ModelArchitecture::Qwen36  => "qwen35moe",
             ModelArchitecture::Mistral => "llama",
@@ -306,7 +310,7 @@ impl ModelArchitecture {
                 // Layer-output scale (scalar, Gemma 3+)
                 ("layer_output_scale.weight", "layer_output_scale.weight"),
             ],
-            ModelArchitecture::HunyuanDense => &[
+            ModelArchitecture::HunyuanDense | ModelArchitecture::Qwen3Vl => &[
                 ("attn_q.weight", "self_attn.q_proj.weight"),
                 ("attn_k.weight", "self_attn.k_proj.weight"),
                 ("attn_v.weight", "self_attn.v_proj.weight"),
@@ -318,6 +322,30 @@ impl ModelArchitecture {
                 ("ffn_down.weight", "mlp.down_proj.weight"),
                 ("attn_norm.weight", "input_layernorm.weight"),
                 ("ffn_norm.weight", "post_attention_layernorm.weight"),
+            ],
+            ModelArchitecture::Haru => &[
+                // Haru-4B stores GGUF tensors WITHOUT `.weight`/`.bias` suffixes on blk.N.*
+                ("attn_q", "self_attn.q_proj.weight"),
+                ("attn_k", "self_attn.k_proj.weight"),
+                ("attn_v", "self_attn.v_proj.weight"),
+                ("attn_output", "self_attn.o_proj.weight"),
+                ("attn_q_norm", "attn_q_norm.weight"),
+                ("attn_k_norm", "attn_k_norm.weight"),
+                ("attn_gate", "attn_gate.weight"),
+                ("ssm_in_qkv", "self_attn.qkv_proj.weight"),
+                ("ssm_in_z", "attn_gate.weight"),
+                ("ssm_in_a", "ssm_alpha.weight"),
+                ("ssm_in_b", "ssm_beta.weight"),
+                ("ssm_conv1d", "ssm_conv1d.weight"),
+                ("ssm_dt_bias", "ssm_dt.bias"),
+                ("ssm_a_log", "ssm_a_log"),
+                ("ssm_norm", "ssm_norm.weight"),
+                ("ssm_out", "ssm_out.weight"),
+                ("ffn_gate", "mlp.gate_proj.weight"),
+                ("ffn_up", "mlp.up_proj.weight"),
+                ("ffn_down", "mlp.down_proj.weight"),
+                ("attn_norm", "input_layernorm.weight"),
+                ("post_attn_norm", "post_attention_layernorm.weight"),
             ],
             _ => &[
                 ("attn_q.weight", "self_attn.q_proj.weight"),
@@ -366,9 +394,24 @@ impl ModelArchitecture {
                 "nextn.enorm.weight",
                 "nextn.hnorm.weight",
             ],
-            ModelArchitecture::HunyuanDense => &[
+            ModelArchitecture::HunyuanDense | ModelArchitecture::Qwen3Vl => &[
                 "attn_q_norm.weight",
                 "attn_k_norm.weight",
+            ],
+            ModelArchitecture::Haru => &[
+                "attn_q_norm",
+                "attn_k_norm",
+                "attn_gate",
+                "ssm_in_qkv",
+                "ssm_in_z",
+                "ssm_in_a",
+                "ssm_in_b",
+                "ssm_conv1d",
+                "ssm_dt_bias",
+                "ssm_a_log",
+                "ssm_norm",
+                "ssm_out",
+                "post_attn_norm",
             ],
             ModelArchitecture::Llama => &["attn_norm.bias", "ffn_norm.bias"],
             ModelArchitecture::Gemma => &[

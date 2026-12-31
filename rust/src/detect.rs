@@ -235,6 +235,41 @@ pub fn plan_prefill_chunk_size(available_ram_mb: u64) -> usize {
     }
 }
 
+/// Magnitude (`e864be6`) Unified Memory Architecture (UMA) Vulkan heap admission ceiling.
+///
+/// On integrated / unified-memory APUs (`dedicated_vram_mb == 0`, e.g. AMD Cezanne/Strix Halo,
+/// Intel Arc Core Ultra, ARM Mali-G720), Vulkan shared memory allocations exceeding 50% of total
+/// host RAM (or `avail_ram_mb - 1200 MB`) trigger WDDM / Linux GTT spill thrashing and
+/// `VK_ERROR_DEVICE_LOST`. This guard enforces `min(host_total_mb / 2, avail_ram_mb - 1200)`.
+/// Discrete GPUs (`dedicated_vram_mb > 0`) admit up to `dedicated_vram_mb - 512`.
+pub fn uma_vulkan_safe_budget_mb(total_ram_mb: u64, avail_ram_mb: u64, dedicated_vram_mb: u64) -> u64 {
+    if dedicated_vram_mb > 0 {
+        dedicated_vram_mb.saturating_sub(512)
+    } else {
+        let half_host = total_ram_mb / 2;
+        let live_headroom = avail_ram_mb.saturating_sub(1200);
+        half_host.min(live_headroom)
+    }
+}
+
+/// Magnitude (`f732af8`) bpw-unbiased decode thread selector with 4->8 super-linear contention guard.
+///
+/// Removes bytes-per-weight scaling bias against narrow 1.58–3 bit formats (`TQ1_0`, `Q2_K`, `Q3_K`)
+/// and prevents scaling from 4 to 8 threads on unified-memory / narrow-quant workloads unless 8 physical
+/// cores provide genuine bandwidth headroom without saturating the memory controller.
+pub fn select_decode_threads(physical_cores: usize, bits_per_weight: f32, is_uma_or_low_ram: bool) -> usize {
+    let cores = physical_cores.max(2);
+    if cores <= 4 {
+        return cores;
+    }
+    // Narrow 1-3 bit formats and low-RAM UMA streaming saturate memory/L3 bandwidth by 4-6 threads;
+    // cap below 8 unless >= 10 physical cores are present (super-linear contention guard).
+    if (bits_per_weight > 0.0 && bits_per_weight <= 3.5 || is_uma_or_low_ram) && cores < 10 {
+        return 6.min(cores.saturating_sub(1)).max(4);
+    }
+    cores.saturating_sub(1).clamp(4, 12)
+}
+
 /// Host OS as a short label. Compile-time; works on Linux, macOS, Windows,
 /// FreeBSD, and inside containers (it's just the kernel the binary runs on).
 pub fn current_os() -> &'static str {
@@ -694,5 +729,19 @@ mod tests {
         std::fs::write(d.join("m.safetensors"), vec![0u8; 1]).unwrap();
         assert!(looks_like_safetensors_dir(&d));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn magnitude_uma_vulkan_cap_and_decode_thread_guard() {
+        // 16 GiB UMA laptop with 11 GiB free -> capped at 50% host RAM (8192 MB), preventing GTT spill!
+        assert_eq!(uma_vulkan_safe_budget_mb(16384, 11000, 0), 8192);
+        // 16 GiB UMA laptop with only 5 GiB free -> capped by live headroom (3800 MB)
+        assert_eq!(uma_vulkan_safe_budget_mb(16384, 5000, 0), 3800);
+        // Discrete 12 GiB GPU -> uses dedicated VRAM minus 512 MB reserve
+        assert_eq!(uma_vulkan_safe_budget_mb(16384, 5000, 12288), 11776);
+
+        // Super-linear 4->8 thread contention guard on 8-core UMA / narrow 2-bit quant
+        assert_eq!(select_decode_threads(8, 2.5, true), 6);
+        assert_eq!(select_decode_threads(12, 4.5, false), 11);
     }
 }

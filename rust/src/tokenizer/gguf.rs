@@ -575,7 +575,9 @@ impl GgufTokenizer {
     /// Load tokenizer vocabulary and merge rules directly from a GGUF file.
     pub fn from_gguf(path: &str) -> Option<Self> {
         let file = GGUFile::open(path).ok()?;
-        let vocab: Vec<String> = match file.metadata.get("tokenizer.ggml.tokens") {
+        let vocab: Vec<String> = match file.metadata.get("tokenizer.ggml.tokens")
+            .or_else(|| file.metadata.get("haru.tokenizer.tokens"))
+        {
             Some(GGUFValue::Array(arr)) => arr
                 .iter()
                 .map(|v| match v {
@@ -590,7 +592,9 @@ impl GgufTokenizer {
         }
 
         // Read BPE merge rules if available
-        let merges: Vec<String> = match file.metadata.get("tokenizer.ggml.merges") {
+        let merges: Vec<String> = match file.metadata.get("tokenizer.ggml.merges")
+            .or_else(|| file.metadata.get("haru.tokenizer.merges"))
+        {
             Some(GGUFValue::Array(arr)) => arr
                 .iter()
                 .map(|v| match v {
@@ -617,6 +621,7 @@ impl GgufTokenizer {
         }
         if let Some(eos) = file
             .get_metadata_int("tokenizer.ggml.eos_token_id")
+            .or_else(|| file.get_metadata_int("haru.eos_token_id"))
             .map(|v| v as usize)
         {
             if eos < tok.vocab.len() {

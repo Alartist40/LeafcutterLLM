@@ -266,24 +266,18 @@ pub fn attention_forward(
     };
 
     // -------------------------------------------------------------------------
-    // Gated attention (M4) — element-wise gate on Q before RoPE
+    // Separate Q-output gate (Haru-4B / Qwen3.5 separate `attn_gate` tensor)
     // -------------------------------------------------------------------------
-    let q_data = if params.use_gate {
-        if let Some(gate_w) = weights.get("self_attn.gate.weight")
-            .or_else(|| weights.get("attn_gate.weight")) {
-            let gate_proj = hidden_states.matmul(gate_w);
-            let mut gated = vec![0.0f32; q.data.len()];
-            for i in 0..gated.len() {
-                let sigmoid = 1.0 / (1.0 + (-gate_proj.data[i]).exp());
-                gated[i] = q.data[i] * sigmoid;
-            }
-            gated
-        } else {
-            q.data.clone()
-        }
+    let separate_out_gate: Option<Vec<f32>> = if params.use_gate && params.head_dim == params.kv_head_dim {
+        weights
+            .get("self_attn.gate.weight")
+            .or_else(|| weights.get("attn_gate.weight"))
+            .map(|gate_w| hidden_states.matmul(gate_w).data)
     } else {
-        q.data.clone()
+        None
     };
+
+    let q_data = q.data.clone();
 
     let k_data = k.data.clone();
 
@@ -453,9 +447,9 @@ pub fn attention_forward(
         }
     }
 
-    // If Q-split gate exists, apply sigmoid element-wise to attention output
-    if let Some(q_gate_data) = q_gate_opt {
-        for i in 0..attn_output.len() {
+    // If Q-split gate or separate `attn_gate` exists, apply sigmoid element-wise to attention output
+    if let Some(q_gate_data) = q_gate_opt.or(separate_out_gate) {
+        for i in 0..attn_output.len().min(q_gate_data.len()) {
             let sigmoid = 1.0 / (1.0 + (-q_gate_data[i]).exp());
             attn_output[i] *= sigmoid;
         }

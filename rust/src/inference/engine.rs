@@ -307,7 +307,7 @@ impl Engine {
         let mut config = model.config.clone();
         // Verify hidden_size against actual tensor dimensions — metadata may lie
         // (e.g. Ministral-3B: metadata says 4096, token_embd.weight is 3072)
-        if let Some(info) = model.file.get_tensor_info("token_embd.weight") {
+        if let Some(info) = model.file.get_tensor_info("token_embd.weight").or_else(|| model.file.get_tensor_info("token_embd")) {
             let actual_hidden = info.dimensions[0] as usize;
             if actual_hidden != config.hidden_size && actual_hidden > 0 {
                 if debug_enabled() {
@@ -323,6 +323,8 @@ impl Engine {
             .filter(|&i| {
                 model.file.get_tensor_info(&format!("blk.{}.attn_norm.weight", i)).is_some()
                     || model.file.get_tensor_info(&format!("blk.{}.ffn_norm.weight", i)).is_some()
+                    || model.file.get_tensor_info(&format!("blk.{}.attn_norm", i)).is_some()
+                    || model.file.get_tensor_info(&format!("blk.{}.post_attn_norm", i)).is_some()
             })
             .count();
         if actual_layers != config.num_hidden_layers && actual_layers > 0 {
@@ -408,8 +410,19 @@ impl Engine {
         // resident) would blow the "large model on small hardware" budget, so
         // it falls back to the per-row mmap path instead.  Override with
         // `LEAFCUTTER_CACHE_HEAD=0`.
-        let lm_head_tied = !model.file.get_tensor_info("output.weight").is_some();
-        let lm_head_tensor_name = if lm_head_tied { "token_embd.weight" } else { "output.weight" };
+        let lm_head_tied = model.file.get_tensor_info("output.weight").is_none()
+            && model.file.get_tensor_info("output").is_none();
+        let lm_head_tensor_name = if lm_head_tied {
+            if model.file.get_tensor_info("token_embd.weight").is_some() {
+                "token_embd.weight"
+            } else {
+                "token_embd"
+            }
+        } else if model.file.get_tensor_info("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "output"
+        };
         // Default ON for models that fully fit in RAM (cache budget == 0):
         // holding output.weight as a resident Q6_K cache makes lm_head a fast
         // quantized GEMV instead of per-row mmap re-dequantization (~310ms →
@@ -491,10 +504,9 @@ impl Engine {
         let num_layers = config.num_hidden_layers;
         for layer_idx in 0..num_layers.min(4) {
             let prefix = format!("blk.{}", layer_idx);
-            let has_qkv = model.file.get_tensor_info(&format!("{}.{}", prefix, "attn_qkv.weight")).is_some();
-            if !has_qkv { continue; }
-
-            if let Some(info) = model.file.get_tensor_info(&format!("{}.{}", prefix, "attn_qkv.weight")) {
+            let qkv_info = model.file.get_tensor_info(&format!("{}.attn_qkv.weight", prefix))
+                .or_else(|| model.file.get_tensor_info(&format!("{}.ssm_in_qkv", prefix)));
+            if let Some(info) = qkv_info {
                 let dims: Vec<Vec<usize>> = info.dimensions.iter().map(|&d| vec![d as usize]).collect();
                 // 2-D GGUF layout: dim[0] is hidden_in (n_embd), dim[1] is conv_dim (= 2*K + V after the qkv projection gap).
                 let hidden_in = *info.dimensions.first().unwrap_or(&0) as usize;
@@ -505,7 +517,9 @@ impl Engine {
                 // and the second dim of `ssm_alpha.weight` = [n_embd, n_v_heads]).
                 // Reference: llama.cpp qwen35.cpp:61  `n_v_heads = hparams.ssm_dt_rank`
                 let num_v_heads = model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_dt.bias"))
+                    .or_else(|| model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_dt_bias")))
                     .or_else(|| model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_a")))
+                    .or_else(|| model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_a_log")))
                     .map(|t| t.dimensions.iter().map(|&d| d as usize).product::<usize>())
                     .unwrap_or(32);
 
@@ -514,12 +528,10 @@ impl Engine {
                 // We can derive it from the FIRST dim of `ssm_alpha.weight`'s *transposed* GGUF layout too,
                 // but the metadata is cleaner. Fall back to `ssm.group_count` then 16.
                 let num_qk_heads: usize = {
-                    // shape of ssm_alpha.weight = [n_embd, n_v_heads] — already tells us V-heads.
-                    // For K-heads, we rely on metadata; ssm.group_count is the canonical key.
-                    if let Some(meta) = model.file.get_metadata_int("qwen35.ssm.group_count") {
-                        let v = meta as usize;
-                        if v > 0 { v } else { 16 }
-                    } else if let Some(meta) = model.file.get_metadata_int("ssm.group_count") {
+                    if let Some(meta) = model.file.get_metadata_int("qwen35.ssm.group_count")
+                        .or_else(|| model.file.get_metadata_int("haru.text.linear_num_key_heads"))
+                        .or_else(|| model.file.get_metadata_int("ssm.group_count"))
+                    {
                         let v = meta as usize;
                         if v > 0 { v } else { 16 }
                     } else {
@@ -528,10 +540,14 @@ impl Engine {
                 };
 
                 // head_v_dim from ssm_out[0] / num_v_heads, OR from ssm_norm.weight shape
-                let head_v_dim = if let Some(out_info) = model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_out.weight")) {
+                let head_v_dim = if let Some(out_info) = model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_out.weight"))
+                    .or_else(|| model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_out")))
+                {
                     let in_v = *out_info.dimensions.first().unwrap_or(&0) as usize;
                     (in_v / num_v_heads.max(1)).max(1)
-                } else if let Some(norm_info) = model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_norm.weight")) {
+                } else if let Some(norm_info) = model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_norm.weight"))
+                    .or_else(|| model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_norm")))
+                {
                     *norm_info.dimensions.first().unwrap_or(&128) as usize
                 } else { 128 };
 
@@ -554,7 +570,9 @@ impl Engine {
                     }
                 }
 
-                let conv_kernel = if let Some(conv_info) = model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_conv1d.weight")) {
+                let conv_kernel = if let Some(conv_info) = model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_conv1d.weight"))
+                    .or_else(|| model.file.get_tensor_info(&format!("{}.{}", prefix, "ssm_conv1d")))
+                {
                     *conv_info.dimensions.first().unwrap_or(&4) as usize
                 } else { 4 };
 
@@ -597,12 +615,18 @@ impl Engine {
         let mut kv_out_dim = 0usize;
         let mut o_in_dim = 0usize;
         for layer_idx in 0..num_layers.min(8) {
-            if let Some(info) = model.file.get_tensor_info(&format!("blk.{}.attn_q.weight", layer_idx)) {
+            if let Some(info) = model.file.get_tensor_info(&format!("blk.{}.attn_q.weight", layer_idx))
+                .or_else(|| model.file.get_tensor_info(&format!("blk.{}.attn_q", layer_idx)))
+            {
                 q_out_dim = info.dimensions[1] as usize;
-                if let Some(k_info) = model.file.get_tensor_info(&format!("blk.{}.attn_k.weight", layer_idx)) {
+                if let Some(k_info) = model.file.get_tensor_info(&format!("blk.{}.attn_k.weight", layer_idx))
+                    .or_else(|| model.file.get_tensor_info(&format!("blk.{}.attn_k", layer_idx)))
+                {
                     kv_out_dim = k_info.dimensions[1] as usize;
                 }
-                if let Some(o_info) = model.file.get_tensor_info(&format!("blk.{}.attn_output.weight", layer_idx)) {
+                if let Some(o_info) = model.file.get_tensor_info(&format!("blk.{}.attn_output.weight", layer_idx))
+                    .or_else(|| model.file.get_tensor_info(&format!("blk.{}.attn_output", layer_idx)))
+                {
                     // GGUF stores 2-D weights as [in_dim, out_dim]
                     o_in_dim = o_info.dimensions[0] as usize;
                 }
@@ -1448,8 +1472,13 @@ impl Engine {
         // not from config.vocab_size (which can be 0 when the tokenizer
         // metadata is missing).  Bounds-checking against 0 would let
         // every token through and produce OOB reads on `embed.data`.
-        let embed_info = self.model.file.get_tensor_info("token_embd.weight")
-            .ok_or_else(|| "Missing token_embd.weight tensor".to_string())?;
+        let (embed_name, embed_info) = if let Some(info) = self.model.file.get_tensor_info("token_embd.weight") {
+            ("token_embd.weight", info)
+        } else if let Some(info) = self.model.file.get_tensor_info("token_embd") {
+            ("token_embd", info)
+        } else {
+            return Err("Missing token_embd.weight / token_embd tensor".to_string());
+        };
         let embed_dim: usize = embed_info.dimensions.first().copied().unwrap_or(hidden_size as u64) as usize;
         let embed_rows: usize = embed_info.dimensions.get(1).copied().unwrap_or(0) as usize;
         if embed_rows == 0 {
@@ -1464,7 +1493,7 @@ impl Engine {
                     token, embed_rows, self.config.vocab_size
                 ));
             }
-            let row = self.model.file.get_tensor_row_f32("token_embd.weight", token)
+            let row = self.model.file.get_tensor_row_f32(embed_name, token)
                 .ok_or_else(|| format!("Failed to read embedding row {}", token))?;
             // Embedding dim may differ from hidden_size (e.g. Ministral-3B: 3072 vs 4096)
             let copy_len = row.len().min(hidden_size).min(embed_dim);
@@ -1491,14 +1520,27 @@ impl Engine {
         } else {
             1.0
         };
+        let embed_name = if self.model.file.get_tensor_info("token_embd.weight").is_some() {
+            "token_embd.weight"
+        } else {
+            "token_embd"
+        };
+        let actual_rows = self
+            .model
+            .file
+            .get_tensor_info(embed_name)
+            .and_then(|t| t.dimensions.get(1).copied())
+            .map(|r| r as usize)
+            .unwrap_or(vocab_size);
+        let eff_vocab = vocab_size.min(actual_rows);
         let logits = if inv != 1.0 {
             let mut scaled = hidden_last.to_vec();
             for v in scaled.iter_mut() {
                 *v *= inv;
             }
-            self.lm_head_projection(&scaled, "token_embd.weight", hidden_size, vocab_size)
+            self.lm_head_projection(&scaled, embed_name, hidden_size, eff_vocab)
         } else {
-            self.lm_head_projection(hidden_last, "token_embd.weight", hidden_size, vocab_size)
+            self.lm_head_projection(hidden_last, embed_name, hidden_size, eff_vocab)
         };
         logits
     }
@@ -1630,6 +1672,39 @@ impl Engine {
                         });
                         return logits;
                     }
+                } else if qtype == crate::model::quant::QuantType::Q8_0 && hidden_size % 32 == 0 {
+                    // Colibri-style zero-allocation mmap Q8_0 LM head dot product (`token_embd` / `output.weight`)
+                    use rayon::prelude::*;
+                    let bpr = hidden_size / 32;
+                    let row_bytes = bpr * 34; // 2-byte f16 scale + 32 i8 quants
+                    let tensor_start = (file.data_offset + info.offset) as usize;
+                    let total_needed = tensor_start + vocab_size * row_bytes;
+                    let mmap = file.raw_mmap();
+                    if total_needed <= mmap.len() {
+                        let mut logits = vec![0.0f32; vocab_size];
+                        let nthreads = rayon::current_num_threads().max(1);
+                        let chunk = (vocab_size / (nthreads * 2)).max(1);
+                        logits.par_chunks_mut(chunk).enumerate().for_each(|(ci, out)| {
+                            let start_row = ci * chunk;
+                            for (jj, dst) in out.iter_mut().enumerate() {
+                                let row_off = tensor_start + (start_row + jj) * row_bytes;
+                                let raw = &mmap[row_off..row_off + row_bytes];
+                                let mut row_sum = 0.0f32;
+                                for b in 0..bpr {
+                                    let blk = &raw[b * 34..(b + 1) * 34];
+                                    let scale = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                                    let a_slice = &hidden_last[b * 32..(b + 1) * 32];
+                                    let mut b_sum = 0.0f32;
+                                    for l in 0..32 {
+                                        b_sum += a_slice[l] * ((blk[2 + l] as i8) as f32);
+                                    }
+                                    row_sum += b_sum * scale;
+                                }
+                                *dst = row_sum;
+                            }
+                        });
+                        return logits;
+                    }
                 }
             }
         }
@@ -1724,7 +1799,8 @@ impl Engine {
 
     fn build_tokenizer_from_model(&self) -> Option<GgufTokenizer> {
         let file = &self.model.file;
-        let tokens = file.metadata.get("tokenizer.ggml.tokens")?;
+        let tokens = file.metadata.get("tokenizer.ggml.tokens")
+            .or_else(|| file.metadata.get("haru.tokenizer.tokens"))?;
         let vocab: Vec<String> = if let crate::model::gguf::GGUFValue::Array(arr) = tokens {
             arr.iter()
                 .filter_map(|v| {
@@ -1743,7 +1819,9 @@ impl Engine {
         }
 
         // Read BPE merge rules if available
-        let merges: Vec<String> = match file.metadata.get("tokenizer.ggml.merges") {
+        let merges: Vec<String> = match file.metadata.get("tokenizer.ggml.merges")
+            .or_else(|| file.metadata.get("haru.tokenizer.merges"))
+        {
             Some(crate::model::gguf::GGUFValue::Array(arr)) => arr
                 .iter()
                 .filter_map(|v| {

@@ -225,10 +225,11 @@ impl GGUFModel {
             return 0; // meminfo unavailable → unlimited (backward compatible)
         }
 
-        // Fast path: if total model size + 1.5 GiB headroom fits in total system RAM,
-        // cache all layers residently in memory (return 0 = unlimited cache budget).
+        // Fast path: only cache ALL layers residently in memory when total model size + 1.5 GiB
+        // headroom fits in CURRENT available host RAM (`avail_mb`). Using `total_mb` here previously
+        // risked exhausting RAM when other desktop apps were already using half of system memory!
         let headroom_bytes = 1536 * 1024 * 1024;
-        if total_model_bytes.saturating_add(headroom_bytes) <= ram_mb * 1024 * 1024 {
+        if avail_mb > 0 && total_model_bytes.saturating_add(headroom_bytes) <= avail_mb * 1024 * 1024 {
             return 0;
         }
 
@@ -350,29 +351,32 @@ impl GGUFModel {
             let prefix = format!("blk.{}", layer_idx);
             // For hybrid architectures, detect layer type from actual tensors
             let has_ssm = self.file.get_tensor_info(&format!("{}.ssm_alpha.weight", prefix)).is_some()
-                || self.file.get_tensor_info(&format!("{}.ssm_out.weight", prefix)).is_some();
-            let _has_fused_qkv = self.file.get_tensor_info(&format!("{}.attn_qkv.weight", prefix)).is_some();
-            let has_separate_attn = self.file.get_tensor_info(&format!("{}.attn_q.weight", prefix)).is_some();
+                || self.file.get_tensor_info(&format!("{}.ssm_out.weight", prefix)).is_some()
+                || self.file.get_tensor_info(&format!("{}.ssm_in_qkv", prefix)).is_some()
+                || self.file.get_tensor_info(&format!("{}.ssm_out", prefix)).is_some();
+            let _has_fused_qkv = self.file.get_tensor_info(&format!("{}.attn_qkv.weight", prefix)).is_some()
+                || self.file.get_tensor_info(&format!("{}.ssm_in_qkv", prefix)).is_some();
+            let has_separate_attn = self.file.get_tensor_info(&format!("{}.attn_q.weight", prefix)).is_some()
+                || self.file.get_tensor_info(&format!("{}.attn_q", prefix)).is_some();
 
             for (gguf_suffix, _engine_name) in mappings.iter() {
                 let name = format!("{}.{}", prefix, gguf_suffix);
                 if self.file.get_tensor_info(&name).is_none() {
-                    // For hybrid architectures (Qwen3.5/3.6), each layer is
+                    // For hybrid architectures (Qwen3.5/3.6/Haru), each layer is
                     // EITHER full-attention OR DeltaNet/SSM.  Don't flag
                     // missing tensors that legitimately don't exist on a
                     // different layer type.
                     if matches!(
                         self.architecture,
-                        ModelArchitecture::Qwen35 | ModelArchitecture::Qwen36
+                        ModelArchitecture::Qwen35 | ModelArchitecture::Qwen36 | ModelArchitecture::Haru
                     ) {
                         // DeltaNet/SSM layers lack separate Q/K/V/O projections
                         if has_ssm
-                            && (gguf_suffix.starts_with("attn_q.weight")
-                                || gguf_suffix.starts_with("attn_k.weight")
-                                || gguf_suffix.starts_with("attn_v.weight")
-                                || gguf_suffix.starts_with("attn_output.weight")
-                                || gguf_suffix.starts_with("attn_q_norm")
-                                || gguf_suffix.starts_with("attn_k_norm"))
+                            && (gguf_suffix.starts_with("attn_q")
+                                || gguf_suffix.starts_with("attn_k")
+                                || gguf_suffix.starts_with("attn_v")
+                                || gguf_suffix.starts_with("attn_output")
+                                || gguf_suffix.starts_with("attn_gate"))
                         {
                             continue;
                         }
@@ -487,9 +491,11 @@ impl GGUFModel {
 
         cfg.hidden_size = Self::get_meta_int(file, &[
             &format!("{}.embedding_length", prefix),
+            &format!("{}.hidden_size", prefix),
             "llama.embedding_length",
             "mistral3.embedding_length",
             "qwen2.embedding_length",
+            "qwen3vl.embedding_length",
             "qwen35.embedding_length",
             "gemma3.embedding_length",
             "gemma4.embedding_length",
@@ -498,9 +504,11 @@ impl GGUFModel {
         .unwrap_or(cfg.hidden_size);
         cfg.num_hidden_layers = Self::get_meta_int(file, &[
             &format!("{}.block_count", prefix),
+            &format!("{}.num_hidden_layers", prefix),
             "llama.block_count",
             "mistral3.block_count",
             "qwen2.block_count",
+            "qwen3vl.block_count",
             "qwen35.block_count",
             "gemma3.block_count",
             "gemma4.block_count",
@@ -516,25 +524,28 @@ impl GGUFModel {
         if nextn_layers > 0 && nextn_layers < cfg.num_hidden_layers {
             cfg.num_hidden_layers -= nextn_layers;
         }
-        cfg.num_attention_heads = Self::get_meta_int(file, &[&format!("{}.attention.head_count", prefix), "llama.attention.head_count", "mistral3.attention.head_count", "qwen2.attention.head_count", "qwen35.attention.head_count"])
+        cfg.num_attention_heads = Self::get_meta_int(file, &[&format!("{}.attention.head_count", prefix), &format!("{}.num_attention_heads", prefix), "llama.attention.head_count", "mistral3.attention.head_count", "qwen2.attention.head_count", "qwen3vl.attention.head_count", "qwen35.attention.head_count"])
             .map(|v| v as usize).unwrap_or(cfg.num_attention_heads);
-        cfg.num_key_value_heads = Self::get_meta_int(file, &[&format!("{}.attention.head_count_kv", prefix), "llama.attention.head_count_kv", "mistral3.attention.head_count_kv", "qwen2.attention.head_count_kv", "qwen35.attention.head_count_kv"])
+        cfg.num_key_value_heads = Self::get_meta_int(file, &[&format!("{}.attention.head_count_kv", prefix), &format!("{}.num_key_value_heads", prefix), "llama.attention.head_count_kv", "mistral3.attention.head_count_kv", "qwen2.attention.head_count_kv", "qwen3vl.attention.head_count_kv", "qwen35.attention.head_count_kv"])
             .map(|v| v as usize).unwrap_or(cfg.num_key_value_heads);
-        cfg.intermediate_size = Self::get_meta_int(file, &[&format!("{}.feed_forward_length", prefix), "llama.feed_forward_length", "mistral3.feed_forward_length", "qwen2.feed_forward_length", "qwen35.feed_forward_length"])
+        cfg.intermediate_size = Self::get_meta_int(file, &[&format!("{}.feed_forward_length", prefix), &format!("{}.intermediate_size", prefix), "llama.feed_forward_length", "mistral3.feed_forward_length", "qwen2.feed_forward_length", "qwen3vl.feed_forward_length", "qwen35.feed_forward_length"])
             .map(|v| v as usize).unwrap_or(cfg.intermediate_size);
-        cfg.max_seq_len = Self::get_meta_int(file, &[&format!("{}.context_length", prefix), "llama.context_length", "mistral3.context_length", "qwen2.context_length", "qwen35.context_length"])
+        cfg.max_seq_len = Self::get_meta_int(file, &[&format!("{}.context_length", prefix), &format!("{}.max_position_embeddings", prefix), "llama.context_length", "mistral3.context_length", "qwen2.context_length", "qwen3vl.context_length", "qwen35.context_length"])
             .map(|v| v as usize).unwrap_or(cfg.max_seq_len);
         cfg.vocab_size = Self::get_meta_int(file, &[&format!("{}.vocab_size", prefix), "tokenizer.ggml.tokens.length", "tokenizer.ggml.vocab_size"])
             .map(|v| v as usize)
             .or_else(|| {
                 file.metadata.get("tokenizer.ggml.tokens")
+                    .or_else(|| file.metadata.get("haru.tokenizer.tokens"))
                     .and_then(|v| if let crate::model::gguf::GGUFValue::Array(arr) = v { Some(arr.len()) } else { None })
             })
             .unwrap_or(cfg.vocab_size);
-        cfg.rope_theta = Self::get_meta_int(file, &[
+        cfg.rope_theta = Self::get_meta_f32(file, &[
                 &format!("{}.rope.freq_base", prefix),
+                &format!("{}.rope_theta", prefix),
                 "llama.rope.freq_base",
                 "qwen2.rope.freq_base",
+                "qwen3vl.rope.freq_base",
                 "qwen35.rope.freq_base",
                 "mistral3.rope.freq_base",
                 "phi3.rope.freq_base",
@@ -543,21 +554,34 @@ impl GGUFModel {
                 "gemma2.rope.freq_base",
                 "gemma3.rope.freq_base",
             ])
-            .map(|v| v as f32)
+            .or_else(|| {
+                Self::get_meta_int(file, &[
+                    &format!("{}.rope.freq_base", prefix),
+                    "llama.rope.freq_base",
+                    "qwen2.rope.freq_base",
+                    "qwen3vl.rope.freq_base",
+                    "qwen35.rope.freq_base",
+                    "mistral3.rope.freq_base",
+                ])
+                .map(|v| v as f32)
+            })
             .unwrap_or(cfg.rope_theta);
 
-        // Partial RoPE dimension count (Qwen3.5/3.6: 64 of 256)
+        // Partial RoPE dimension count (Qwen3.5/3.6/Haru: 64 of 256)
         cfg.rope_dim = Self::get_meta_int(file, &[
                 &format!("{}.rope.dimension_count", prefix),
+                &format!("{}.rotary_dim", prefix),
                 "qwen35.rope.dimension_count",
                 "llama.rope.dimension_count",
             ])
             .map(|v| v as usize)
-            .unwrap_or(cfg.head_dim);
+            .unwrap_or(0);
 
         // RMS norm epsilon (model-specific, e.g., Qwen35 uses 1e-6)
         cfg.norm_eps = Self::get_meta_f32(file, &[
                 &format!("{}.attention.layer_norm_rms_epsilon", prefix),
+                &format!("{}.rms_norm_eps", prefix),
+                "qwen3vl.attention.layer_norm_rms_epsilon",
                 "qwen35.attention.layer_norm_rms_epsilon",
                 "llama.attention.layer_norm_rms_epsilon",
             ])
@@ -580,12 +604,14 @@ impl GGUFModel {
         cfg.head_dim = (0..cfg.num_hidden_layers)
             .find_map(|i| {
                 file.get_tensor_info(&format!("blk.{}.attn_q.weight", i))
+                    .or_else(|| file.get_tensor_info(&format!("blk.{}.attn_q", i)))
                     .map(|t| t.dimensions[1] as usize / cfg.num_attention_heads)
             })
+            .or_else(|| Self::get_meta_int(file, &[&format!("{}.head_dim", prefix)]).map(|v| v as usize))
             .unwrap_or(cfg.hidden_size / cfg.num_attention_heads);
 
         // Compressed KV dimensions (M5) — for Qwen3.5, key_length != embedding_length / head_count
-        cfg.kv_head_dim = Self::get_meta_int(file, &[&format!("{}.attention.key_length", prefix), "llama.attention.key_length", "mistral3.attention.key_length", "qwen35.attention.key_length"])
+        cfg.kv_head_dim = Self::get_meta_int(file, &[&format!("{}.attention.key_length", prefix), &format!("{}.head_dim", prefix), "llama.attention.key_length", "mistral3.attention.key_length", "qwen3vl.attention.key_length", "qwen35.attention.key_length"])
             .map(|v| v as usize)
             .unwrap_or(cfg.head_dim);
 
@@ -597,6 +623,7 @@ impl GGUFModel {
         // EOS token ID — per-model, not hardcoded to 2
         cfg.eos_token = Self::get_meta_int(file, &[
                 "tokenizer.ggml.eos_token_id",
+                "haru.eos_token_id",
                 &format!("{}.eos_token_id", prefix),
                 "llama.eos_token_id",
                 "qwen2.eos_token_id",
@@ -760,6 +787,10 @@ impl GGUFModel {
                         "ssm_alpha.weight" | "ssm_beta.weight" | "ssm_conv1d.weight"
                             | "ssm_dt.bias" | "ssm_norm.weight" | "ssm_out.weight"
                             | "ssm_a" | "ssm_state.weight" | "ssm_gate.weight"
+                            | "ssm_in_qkv" | "ssm_in_z" | "ssm_in_a" | "ssm_in_b"
+                            | "ssm_conv1d" | "ssm_dt_bias" | "ssm_a_log" | "ssm_norm" | "ssm_out"
+                            | "attn_q" | "attn_k" | "attn_v" | "attn_output"
+                            | "attn_q_norm" | "attn_k_norm" | "attn_gate"
                             | "attn_q_norm.weight" | "attn_k_norm.weight" | "attn_v_norm.weight"
                             | "attn_q.weight" | "attn_k.weight" | "attn_v.weight"
                             | "attn_output.weight" // absent on DeltaNet layers
@@ -915,6 +946,13 @@ impl GGUFModel {
                     }
                     (Tensor::from_q6_k_only(mat, shape_gguf.clone()), false)
                 }
+                QuantType::Q5_0 | QuantType::Q5_1 => {
+                    // Q5_0 / Q5_1 2D weight matrices in GGUF are stored `[cols, rows]` in GGUF dims,
+                    // i.e. `rows` contiguous blocks of `cols` elements (= `shape_data = [shape_gguf[1], shape_gguf[0]]`).
+                    // `Tensor::matmul` expects `B` to have shape `[k, n] = [cols, rows]`, so transpose `is_2d` after row-major dequant.
+                    let t = Self::dequantize(raw, info.typ, shape_data.clone())?;
+                    (t, is_2d)
+                }
                 _ => {
                     // F32/F16/BF16: data is stored GGUF-native (row-major in
                     // declared dims). Use shape_gguf DIRECTLY without swap.
@@ -967,12 +1005,15 @@ impl GGUFModel {
 
         // Only load norm weights.  Embed and lm_head are kept in the mmap'd GGUF file
         // and read per-token / per-row during inference.
-        if let Some(raw) = self.file.get_tensor_raw("output_norm.weight") {
-            if let Some(info) = self.file.get_tensor_info("output_norm.weight") {
-                let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
-                let mut tensor = Self::dequantize(raw, info.typ, shape)?;
-                sanitize_weights(&mut tensor);
-                weights.insert("model.norm.weight".to_string(), tensor);
+        for norm_key in ["output_norm.weight", "output_norm"] {
+            if let Some(raw) = self.file.get_tensor_raw(norm_key) {
+                if let Some(info) = self.file.get_tensor_info(norm_key) {
+                    let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
+                    let mut tensor = Self::dequantize(raw, info.typ, shape)?;
+                    sanitize_weights(&mut tensor);
+                    weights.insert("model.norm.weight".to_string(), tensor);
+                    break;
+                }
             }
         }
 
@@ -1014,7 +1055,11 @@ impl GGUFModel {
             }
             QuantType::Q4_0 => kernels::dequantize_q4_0(data, &mut out),
             QuantType::Q4_1 => kernels::dequantize_q4_1(data, &mut out),
+            QuantType::Q5_0 => kernels::dequantize_q5_0(data, &mut out),
+            QuantType::Q5_1 => kernels::dequantize_q5_1(data, &mut out),
             QuantType::Q8_0 => kernels::dequantize_q8_0(data, &mut out),
+            QuantType::Q2_K => kernels::dequantize_q2_k(data, &mut out),
+            QuantType::Q3_K => kernels::dequantize_q3_k(data, &mut out),
             QuantType::Q4_K => kernels::dequantize_q4_k(data, &mut out),
             QuantType::Q5_K => kernels::dequantize_q5_k(data, &mut out),
             QuantType::Q6_K => kernels::dequantize_q6_k(data, &mut out),

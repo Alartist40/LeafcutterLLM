@@ -391,17 +391,22 @@ fn compute_decay_rates(
         .map(|t| t.data.clone())
         .unwrap_or_else(|| vec![0.0f32; num_heads]);
 
-    let a_vec = weights.get("ssm_a")
-        .map(|t| t.data.clone())
-        .unwrap_or_else(|| vec![-1.0f32; num_heads]);
+    let (a_vec, a_is_log) = if let Some(t) = weights.get("ssm_a") {
+        (t.data.clone(), false)
+    } else if let Some(t) = weights.get("ssm_a_log") {
+        (t.data.clone(), true)
+    } else {
+        (vec![-1.0f32; num_heads], false)
+    };
 
     let mut decay = vec![0.0f32; seq_len * num_heads];
     for s in 0..seq_len {
         for h in 0..num_heads {
             let alpha_val = alpha_proj.data[s * num_heads + h];
             let dt_val = dt_bias.get(h).copied().unwrap_or(0.0);
-            let a = a_vals(h, &a_vec);
-            // ssm_a is already A = -exp(A_log) from GGUF conversion
+            let raw_a = a_vals(h, &a_vec);
+            // `ssm_a` is `-exp(A_log)` in Qwen3.5 GGUFs, while Haru stores `ssm_a_log = A_log`.
+            let a = if a_is_log { -raw_a.exp() } else { raw_a };
             let dt = softplus(alpha_val + dt_val);
             decay[s * num_heads + h] = (dt * a).exp();
         }
