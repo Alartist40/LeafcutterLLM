@@ -172,27 +172,43 @@ pub unsafe fn q8_0_matmul_neon(a: &[f32], b: &Q8Matrix, c: &mut [f32], m: usize,
 pub fn q8_0_matmul_transposed_b(a: &[f32], b: &Q8Matrix, c: &mut [f32], m: usize, k: usize, n: usize) {
     assert_eq!(b.cols, k, "B cols must match k in transposed mode");
     assert_eq!(b.rows, n, "B rows must match n in transposed mode");
-    for v in c.iter_mut() { *v = 0.0; }
 
     // Fast path: m == 1 autoregressive token generation hot path (Colibri integer dot)
     if m == 1 {
+        for v in c.iter_mut() { *v = 0.0; }
         super::colibri_gemv::colibri_q8_0_gemv(a, b, c, k, n);
         return;
     }
 
+    use rayon::prelude::*;
     let bpr = b.cols / 32;
-    let mut temp = vec![0.0f32; k];
-    for j in 0..n {
-        let row_base = j * bpr;
-        for block_idx in 0..bpr {
-            let block = &b.blocks[row_base + block_idx];
-            let base = block_idx * 32;
-            block.dequantize(&mut temp[base..base + 32]);
-        }
-        for i in 0..m {
-            let mut acc = 0.0f32;
-            for l in 0..k { acc += a[i * k + l] * temp[l]; }
-            c[i * n + j] = acc;
+    let nthreads = rayon::current_num_threads().max(1);
+    let j_chunk = (n / (nthreads * 2)).max(16);
+    let mut c_t = vec![0.0f32; n * m];
+    c_t.par_chunks_mut(j_chunk * m)
+        .enumerate()
+        .for_each(|(ci, dst)| {
+            let j_start = ci * j_chunk;
+            let rows_here = dst.len() / m;
+            let mut temp = vec![0.0f32; k];
+            for jj in 0..rows_here {
+                let j = j_start + jj;
+                let row_base = j * bpr;
+                for block_idx in 0..bpr {
+                    let block = &b.blocks[row_base + block_idx];
+                    let base = block_idx * 32;
+                    block.dequantize(&mut temp[base..base + 32]);
+                }
+                let out_j = &mut dst[jj * m..(jj + 1) * m];
+                for i in 0..m {
+                    out_j[i] = super::simd::simd_dot_product(&a[i * k..(i + 1) * k], &temp);
+                }
+            }
+        });
+    for i in 0..m {
+        let row_out = &mut c[i * n..(i + 1) * n];
+        for j in 0..n {
+            row_out[j] = c_t[j * m + i];
         }
     }
 }
@@ -372,19 +388,35 @@ pub fn q4_0_matmul_transposed_b(a: &[f32], b: &Q4Matrix, c: &mut [f32], m: usize
         return;
     }
 
+    use rayon::prelude::*;
     let bpr = b.cols / 32;
-    let mut temp = vec![0.0f32; k];
-    for j in 0..n {
-        let row_base = j * bpr;
-        for block_idx in 0..bpr {
-            let block = &b.blocks[row_base + block_idx];
-            let base = block_idx * 32;
-            block.dequantize(&mut temp[base..base + 32]);
-        }
-        for i in 0..m {
-            let mut acc = 0.0f32;
-            for l in 0..k { acc += a[i * k + l] * temp[l]; }
-            c[i * n + j] = acc;
+    let nthreads = rayon::current_num_threads().max(1);
+    let j_chunk = (n / (nthreads * 2)).max(16);
+    let mut c_t = vec![0.0f32; n * m];
+    c_t.par_chunks_mut(j_chunk * m)
+        .enumerate()
+        .for_each(|(ci, dst)| {
+            let j_start = ci * j_chunk;
+            let rows_here = dst.len() / m;
+            let mut temp = vec![0.0f32; k];
+            for jj in 0..rows_here {
+                let j = j_start + jj;
+                let row_base = j * bpr;
+                for block_idx in 0..bpr {
+                    let block = &b.blocks[row_base + block_idx];
+                    let base = block_idx * 32;
+                    block.dequantize(&mut temp[base..base + 32]);
+                }
+                let out_j = &mut dst[jj * m..(jj + 1) * m];
+                for i in 0..m {
+                    out_j[i] = super::simd::simd_dot_product(&a[i * k..(i + 1) * k], &temp);
+                }
+            }
+        });
+    for i in 0..m {
+        let row_out = &mut c[i * n..(i + 1) * n];
+        for j in 0..n {
+            row_out[j] = c_t[j * m + i];
         }
     }
 }

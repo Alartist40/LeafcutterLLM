@@ -317,28 +317,36 @@ impl GgufTokenizer {
             // tokens, but `[THINK]` is NOT (HF splits it into `[`, `TH`,
             // `INK`, `]`), so it must stay in the word stream for BPE to
             // shatter it identically.
-            let (is_marker, _close_len) = if c == '[' {
-                (true, 1usize)
+            let marker_kind = if c == '[' {
+                1u8
             } else if c == '<' && i + 2 < n && chars[i + 1] == '|' {
-                (true, 2usize)
+                2u8
+            } else if c == '<' && i + 2 < n && (chars[i + 1] == '/' || chars[i + 1].is_ascii_alphabetic()) {
+                3u8 // XML-style special tokens in vocab: `<think>`, `</think>`, `<tool_call>`, `<tts_pad>`, etc.
             } else {
-                (false, 0)
+                0u8
             };
-            if is_marker {
+            if marker_kind != 0 {
                 let mut j = i + 1;
-                if c == '[' {
-                    while j < n && chars[j] != ']' {
-                        j += 1;
+                let token_len = match marker_kind {
+                    1 => {
+                        while j < n && chars[j] != ']' {
+                            j += 1;
+                        }
+                        if j < n { j + 1 - i } else { 0 }
                     }
-                } else {
-                    while j < n - 1 && !(chars[j] == '|' && chars[j + 1] == '>') {
-                        j += 1;
+                    2 => {
+                        while j < n - 1 && !(chars[j] == '|' && chars[j + 1] == '>') {
+                            j += 1;
+                        }
+                        if j < n - 1 { j + 2 - i } else { 0 }
                     }
-                }
-                let token_len = if c == '[' {
-                    if j < n { j + 1 - i } else { 0 }
-                } else {
-                    if j < n - 1 { j + 2 - i } else { 0 }
+                    _ => {
+                        while j < n && j - i <= 28 && chars[j] != '>' && chars[j] != '<' && chars[j] != '\u{0120}' && chars[j] != '\u{010A}' {
+                            j += 1;
+                        }
+                        if j < n && chars[j] == '>' { j + 1 - i } else { 0 }
+                    }
                 };
                 if token_len > 0 {
                     let token: String = chars[i..i + token_len].iter().collect();
@@ -928,5 +936,21 @@ mod tests {
         let tok = GgufTokenizer::from_vocab(vocab);
         let text = tok.decode(&[0, 1, 2]);
         assert_eq!(text, "a b");
+    }
+
+    #[test]
+    fn test_xml_special_tokens_like_think_encode_as_single_ids() {
+        let vocab = vec![
+            "<|im_start|>".to_string(),
+            "<|im_end|>".to_string(),
+            "<think>".to_string(),
+            "</think>".to_string(),
+            "Ċ".to_string(),
+            "Hi".to_string(),
+        ];
+        let merges = vec!["H i".to_string()];
+        let tok = GgufTokenizer::from_vocab_and_merges(vocab, merges);
+        let ids = tok.encode("<|im_start|><think>\n</think>\nHi<|im_end|>", false);
+        assert_eq!(ids, vec![0, 2, 4, 3, 4, 5, 1]);
     }
 }

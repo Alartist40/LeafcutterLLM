@@ -139,11 +139,43 @@ unsafe fn colibri_dot_i8_i8_neon_dotprod(w: &[i8], x: &[i8], len: usize) -> i32 
 
 #[inline]
 fn colibri_q8_0_block_dot_f32(block_qs: &[i8; 32], scale: f32, a: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !crate::deterministic::enabled()
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+        {
+            return unsafe { colibri_q8_0_block_dot_avx2(block_qs, scale, a) };
+        }
+    }
     let mut sum = 0.0f32;
     for i in 0..32 {
         sum += a[i] * (block_qs[i] as f32 * scale);
     }
     sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn colibri_q8_0_block_dot_avx2(block_qs: &[i8; 32], scale: f32, a: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc = 0.0f32;
+    let sv = _mm256_set1_ps(scale);
+    let q_ptr = block_qs.as_ptr();
+    let a_ptr = a.as_ptr();
+    for chunk in 0..4 {
+        let q8 = _mm_loadl_epi64(q_ptr.add(chunk * 8) as *const __m128i);
+        let q32 = _mm256_cvtepi8_epi32(q8);
+        let qf = _mm256_mul_ps(_mm256_cvtepi32_ps(q32), sv);
+        let af = _mm256_loadu_ps(a_ptr.add(chunk * 8));
+        let prod = _mm256_mul_ps(af, qf);
+        let mut lanes = [0.0f32; 8];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), prod);
+        for l in lanes {
+            acc += l;
+        }
+    }
+    acc
 }
 
 #[inline]

@@ -24,6 +24,10 @@ pub struct DeltaNetParams {
     pub conv_kernel: usize,
     pub state_size: usize,
     pub norm_eps: f32,
+    /// True for Haru (`speech.cpp` / checkpoint layout), where V-heads are grouped
+    /// by the Q/K head they share (`h_qk = h_v / (Hv / Hk)`). False for `llama.cpp`
+    /// Qwen3.5 GGUFs (`h_qk = h_v % Hk`).
+    pub grouped_v_heads: bool,
 }
 
 impl Default for DeltaNetParams {
@@ -37,6 +41,7 @@ impl Default for DeltaNetParams {
             conv_kernel: 4,
             state_size: 128,
             norm_eps: 1e-5,
+            grouped_v_heads: false,
         }
     }
 }
@@ -243,9 +248,14 @@ pub fn deltanet_forward(
     // llama-model.cpp:523-525): v_head h_v pairs with q/k head (h_v % num_qk_heads).
     // The GGUF converter reorders V to tiled order [K0_v0, K1_v0, ..., K0_v1, ...],
     // so the v_head index itself gives the q/k head via modulo.
+    let v_per_qk = (params.num_v_heads / params.num_qk_heads.max(1)).max(1);
     for s in 0..seq_len {
         for h_v in 0..params.num_v_heads {
-            let h_qk = h_v % params.num_qk_heads;
+            let h_qk = if params.grouped_v_heads {
+                (h_v / v_per_qk).min(params.num_qk_heads.saturating_sub(1))
+            } else {
+                h_v % params.num_qk_heads
+            };
             let q_base = s * params.num_qk_heads * params.head_k_dim + h_qk * params.head_k_dim;
             let k_base = s * params.num_qk_heads * params.head_k_dim + h_qk * params.head_k_dim;
             let q_h = &q.data[q_base..q_base + params.head_k_dim];
@@ -639,6 +649,7 @@ mod tests {
             conv_kernel: 4,
             state_size: 8,
             norm_eps: 1e-6,
+            grouped_v_heads: false,
         };
 
         let mut cache = DeltaNetStateCache::new();

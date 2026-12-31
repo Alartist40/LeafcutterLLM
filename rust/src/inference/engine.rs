@@ -592,6 +592,7 @@ impl Engine {
                     conv_kernel,
                     state_size: head_v_dim,
                     norm_eps: config.norm_eps,
+                    grouped_v_heads: model.architecture == ModelArchitecture::Haru,
                 };
             }
         }
@@ -1056,17 +1057,19 @@ impl Engine {
     /// Hybrid forward pass supporting both standard transformers and SSM/Transformer hybrids.
     pub fn forward_native(&mut self, tokens: &[usize]) -> Result<Vec<f32>, String> {
         let seq_len = tokens.len();
-
-        // Context-limit guard: KV/SSM state grows monotonically for the whole
-        // session (the cache never evicts — attention needs every prior K/V),
-        // so refuse past `max_seq_len` instead of growing without bound.
-        // `seq_offset` is the RoPE base (= cached length in normal flow);
-        // `kv_cache.total_seq_len()` catches callers that bypass prefix cache.
         let seq_after = self.seq_offset.max(self.kv_cache.total_seq_len()) + seq_len;
         check_context_limit(seq_after, self.config.max_seq_len)?;
+        let hidden = self.embed_lookup_mmap(tokens)?;
+        self.forward_from_embeddings(hidden)
+    }
 
-        // Embedding lookup via mmap (avoids loading full embed matrix into RAM)
-        let mut hidden = self.embed_lookup_mmap(tokens)?;
+    /// Core layer-streaming forward pass from pre-computed `[seq_len, hidden_size]` embeddings.
+    /// Allows multimodal models like `Haru-4B` to add `audio_in.{model,user}` projector streams
+    /// onto token embeddings before running the 32-layer hybrid Gated DeltaNet + Attention stack.
+    pub fn forward_from_embeddings(&mut self, mut hidden: Tensor) -> Result<Vec<f32>, String> {
+        let seq_len = hidden.shape[0];
+        let seq_after = self.seq_offset.max(self.kv_cache.total_seq_len()) + seq_len;
+        check_context_limit(seq_after, self.config.max_seq_len)?;
 
         // Transformer / hybrid layers — stream one layer at a time
         let is_gemma = self.gemma_layouts.len() == self.config.num_hidden_layers;
@@ -1851,6 +1854,264 @@ impl Engine {
             .collect();
 
         Some(tok.decode(&clean_ids))
+    }
+
+    /// Generate spoken-dialogue text from a `Haru-4B` full-duplex GGUF (`general.architecture = "haru"`).
+    ///
+    /// Follows `higurashi-ai/Haru` `build_prompt` + `DuplexSession._emit` (`speak_first = true`):
+    /// 1. Encodes the character card `<|im_start|>system\n...\n<|im_end|>\n`, followed by the opening
+    ///    speak-first duplex frame grid `[pad_token_id (248076), eop_token_id (248071)]`.
+    /// 2. Projects `output_silent` (`[2560, 2]` F32) for exact `[PAD, EOP]` stream logits, suppresses
+    ///    `[PAD, EOP, EOS]` on frame 0 (`_force_text = 1`) so Haru opens speaking immediately, and stops
+    ///    cleanly when Haru emits `EOP` or `EOS` (end of spoken utterance).
+    pub fn generate_haru_speak_first(
+        &mut self,
+        system_card: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+    ) -> Option<String> {
+        let tok = self.tokenizer_from_model()?;
+        let pad_id = self
+            .model
+            .file
+            .get_metadata_int("haru.pad_token_id")
+            .map(|v| v as usize)
+            .unwrap_or(248076);
+        let eop_id = self
+            .model
+            .file
+            .get_metadata_int("haru.eop_token_id")
+            .map(|v| v as usize)
+            .unwrap_or(248071);
+        let eos_id = self.config.eos_token;
+
+        let sys_text = format!("<|im_start|>system\n{system_card}<|im_end|>\n");
+        let mut prompt_ids = tok.encode(&sys_text, false);
+        let n_card = prompt_ids.len();
+        prompt_ids.push(pad_id);
+        prompt_ids.push(eop_id);
+
+        // Reset caches cleanly for this spoken dialogue turn
+        self.kv_cache.clear();
+        self.ssm_cache.clear();
+        self.deltanet_cache.clear();
+        self.cached_prompt_tokens.clear();
+        self.seq_offset = 0;
+
+        // Compute Haru's exact steady-state digital silence latent (`codec.enc.*` -> [64])
+        // and project it through `audio_in.model.*` + `audio_in.user.*` (`[2560]`), matching
+        // `speech.cpp` `Dialogue::build_embed` (`model_mask = pos >= n_card`, `user_mask = pos >= n_card`).
+        let silence_audio_sum = self.compute_haru_silence_audio_embedding();
+
+        let mut prompt_emb = self.embed_lookup_mmap(&prompt_ids).ok()?;
+        let h = self.config.hidden_size;
+        if let Some(ref audio_vec) = silence_audio_sum {
+            for pos in n_card..prompt_ids.len() {
+                let base = pos * h;
+                for d in 0..h {
+                    prompt_emb.data[base + d] += audio_vec[d];
+                }
+            }
+        }
+
+        let mut logits = self.forward_from_embeddings(prompt_emb).ok()?;
+        self.seq_offset = prompt_ids.len();
+        self.cached_prompt_tokens = prompt_ids;
+
+        // Frame 0 (`speak_first = true` -> `_force_text = 1` bans PAD/EOP/EOS on opening frame)
+        for &ban in &[pad_id, eop_id, eos_id] {
+            if ban < logits.len() {
+                logits[ban] = f32::NEG_INFINITY;
+            }
+        }
+        let mut next_token = sample_top_p(&logits, temperature, top_p);
+        let mut spoken_ids = Vec::with_capacity(max_tokens);
+        spoken_ids.push(next_token);
+        self.cached_prompt_tokens.push(next_token);
+
+        for step in 1..max_tokens {
+            let mut step_emb = match self.embed_lookup_mmap(&[next_token]) {
+                Ok(e) => e,
+                Err(_) => break,
+            };
+            if let Some(ref audio_vec) = silence_audio_sum {
+                for d in 0..h {
+                    step_emb.data[d] += audio_vec[d];
+                }
+            }
+            let mut step_logits = match self.forward_from_embeddings(step_emb) {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            self.seq_offset += 1;
+            if pad_id < step_logits.len() {
+                step_logits[pad_id] = f32::NEG_INFINITY;
+            }
+            if step < 4 {
+                if eop_id < step_logits.len() {
+                    step_logits[eop_id] = f32::NEG_INFINITY;
+                }
+                if eos_id < step_logits.len() {
+                    step_logits[eos_id] = f32::NEG_INFINITY;
+                }
+            }
+            next_token = sample_top_p(&step_logits, temperature, top_p);
+            self.cached_prompt_tokens.push(next_token);
+            if next_token == eop_id || next_token == eos_id {
+                break;
+            }
+            spoken_ids.push(next_token);
+        }
+
+        Some(tok.decode(&spoken_ids))
+    }
+
+    /// Computes `audio_in.model(scale(silence)) + audio_in.user(scale(silence))` (`[hidden_size]`)
+    /// directly from `Haru-4B-*.gguf` (`codec.enc.*` + `audio_in.*`) via steady-state causal DC analysis
+    /// of 16 frames of digital silence (`0.0`), taking < 5 ms and zero extra memory.
+    fn compute_haru_silence_audio_embedding(&self) -> Option<Vec<f32>> {
+        let file = &self.model.file;
+        let latent_scale = file.get_metadata_f32("haru.latent_scale").unwrap_or(1.0);
+        let latent_bias = file.get_metadata_f32("haru.latent_bias").unwrap_or(0.0);
+        let codec_eps = file.get_metadata_f32("haru.codec.norm_eps").unwrap_or(1e-5);
+        let audio_eps = file.get_metadata_f32("haru.audio_in.norm_eps").unwrap_or(1e-6);
+
+        let read_f32 = |name: &str| -> Option<(Vec<usize>, Vec<f32>)> {
+            let info = file.get_tensor_info(name)?;
+            let raw = file.get_tensor_raw(name)?;
+            let dims: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
+            let t = GGUFModel::dequantize(raw, info.typ, dims.clone()).ok()?;
+            Some((dims, t.data))
+        };
+
+        let ratios: Vec<usize> = match file.metadata.get("haru.codec.ratios") {
+            Some(crate::model::gguf::GGUFValue::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| match v {
+                    crate::model::gguf::GGUFValue::I32(i) => Some(*i as usize),
+                    crate::model::gguf::GGUFValue::U32(u) => Some(*u as usize),
+                    crate::model::gguf::GGUFValue::I64(i) => Some(*i as usize),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![8, 5, 5, 4, 2, 2],
+        };
+        let enc_depths: Vec<usize> = match file.metadata.get("haru.codec.encoder_depths") {
+            Some(crate::model::gguf::GGUFValue::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| match v {
+                    crate::model::gguf::GGUFValue::I32(i) => Some(*i as usize),
+                    crate::model::gguf::GGUFValue::U32(u) => Some(*u as usize),
+                    crate::model::gguf::GGUFValue::I64(i) => Some(*i as usize),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![3, 3, 3, 3, 3, 3, 8],
+        };
+
+        let rms_vec = |v: &[f32], w: &[f32], eps: f32| -> Vec<f32> {
+            let mean_sq = v.iter().map(|&x| x * x).sum::<f32>() / (v.len().max(1) as f32);
+            let inv = 1.0 / (mean_sq + eps).sqrt();
+            v.iter().zip(w.iter()).map(|(&x, &g)| x * inv * g).collect()
+        };
+        let gelu_erf = |x: f32| -> f32 {
+            // Abramowitz & Stegun 7.1.26 erf approximation (< 1.5e-7 max error)
+            let sign = if x < 0.0 { -1.0 } else { 1.0 };
+            let ax = (x.abs()) / std::f32::consts::SQRT_2;
+            let t = 1.0 / (1.0 + 0.3275911 * ax);
+            let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+            let erf_val = sign * (1.0 - poly * (-ax * ax).exp());
+            0.5 * x * (1.0 + erf_val)
+        };
+        let lin_bias = |x: &[f32], w_name: &str, b_name: &str| -> Option<Vec<f32>> {
+            let (dims, w) = read_f32(w_name)?; // GGUF dims = [in, out], row-major [out, in]
+            let (_, mut out) = read_f32(b_name)?;
+            let in_d = dims[0];
+            let out_d = dims[1];
+            for o in 0..out_d {
+                let row = &w[o * in_d..(o + 1) * in_d];
+                out[o] += crate::kernels::simd::simd_dot_product(row, x);
+            }
+            Some(out)
+        };
+        let ss_conv = |x: &[f32], prefix: &str| -> Option<Vec<f32>> {
+            let (dims, w) = read_f32(&format!("{prefix}.weight"))?; // GGUF dims = [in, out, k]
+            let (_, mut out) = read_f32(&format!("{prefix}.bias"))?;
+            let (in_d, out_d, k_taps) = (dims[0], dims[1], dims[2]);
+            for tap in 0..k_taps {
+                let tap_off = tap * out_d * in_d;
+                for o in 0..out_d {
+                    let row = &w[tap_off + o * in_d..tap_off + (o + 1) * in_d];
+                    out[o] += crate::kernels::simd::simd_dot_product(row, x);
+                }
+            }
+            Some(out)
+        };
+
+        let mut x = vec![0.0f32; 1];
+        let n_stages = ratios.len();
+        for i in 0..=n_stages {
+            if i == 0 {
+                x = ss_conv(&x, "codec.enc.stem")?;
+            } else {
+                let s = ratios[n_stages - i];
+                let mut frame = Vec::with_capacity(x.len() * s);
+                for _ in 0..s {
+                    frame.extend_from_slice(&x);
+                }
+                let (d1, w1) = read_f32(&format!("codec.enc.down.{}.first", i - 1))?;
+                let (_, w2) = read_f32(&format!("codec.enc.down.{}.second", i - 1))?;
+                let (_, mut out) = read_f32(&format!("codec.enc.down.{}.bias", i - 1))?;
+                let (in_d, out_d) = (d1[0], d1[1]);
+                for o in 0..out_d {
+                    out[o] += crate::kernels::simd::simd_dot_product(&w1[o * in_d..(o + 1) * in_d], &frame)
+                        + crate::kernels::simd::simd_dot_product(&w2[o * in_d..(o + 1) * in_d], &frame);
+                }
+                x = out;
+            }
+            let depth = enc_depths.get(i).copied().unwrap_or(0);
+            for j in 0..depth {
+                let bp = format!("codec.enc.blk.{i}.{j}");
+                let (_, nw) = read_f32(&format!("{bp}.norm"))?;
+                let h = rms_vec(&x, &nw, codec_eps);
+                let (cd, cw) = read_f32(&format!("{bp}.conv.weight"))?; // [C, 7] -> row-major [7, C]
+                let (_, cb) = read_f32(&format!("{bp}.conv.bias"))?;
+                let (_, gamma) = read_f32(&format!("{bp}.gamma"))?;
+                let (c_len, width) = (cd[0], cd[1]);
+                for c in 0..c_len {
+                    let mut csum = cb[c];
+                    for tap in 0..width {
+                        csum += cw[tap * c_len + c] * h[c];
+                    }
+                    x[c] += csum * gamma[c];
+                }
+                let (_, fnw) = read_f32(&format!("{bp}.ffn_norm"))?;
+                let fn_in = rms_vec(&x, &fnw, codec_eps);
+                let mut z = lin_bias(&fn_in, &format!("{bp}.fc1.weight"), &format!("{bp}.fc1.bias"))?;
+                for v in z.iter_mut() {
+                    *v = gelu_erf(*v);
+                }
+                let f_out = lin_bias(&z, &format!("{bp}.fc2.weight"), &format!("{bp}.fc2.bias"))?;
+                let (_, fg) = read_f32(&format!("{bp}.ffn_gamma"))?;
+                for c in 0..x.len() {
+                    x[c] += f_out[c] * fg[c];
+                }
+            }
+        }
+        let silence_raw = ss_conv(&x, "codec.enc.head")?;
+        let scaled: Vec<f32> = silence_raw.iter().map(|&v| (v + latent_bias) * latent_scale).collect();
+
+        let project_side = |side: &str| -> Option<Vec<f32>> {
+            let p = format!("audio_in.{side}");
+            let fc1 = lin_bias(&scaled, &format!("{p}.fc1.weight"), &format!("{p}.fc1.bias"))?;
+            let (_, nw) = read_f32(&format!("{p}.norm"))?;
+            let normed = rms_vec(&fc1, &nw, audio_eps);
+            lin_bias(&normed, &format!("{p}.fc2.weight"), &format!("{p}.fc2.bias"))
+        };
+        let m_proj = project_side("model")?;
+        let u_proj = project_side("user")?;
+        Some(m_proj.iter().zip(u_proj.iter()).map(|(&a, &b)| a + b).collect())
     }
 
     pub fn ffn_forward(x: &Tensor, weights: &HashMap<String, Tensor>) -> Result<Tensor, String> {

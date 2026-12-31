@@ -954,11 +954,19 @@ impl GGUFModel {
                     (t, is_2d)
                 }
                 _ => {
-                    // F32/F16/BF16: data is stored GGUF-native (row-major in
-                    // declared dims). Use shape_gguf DIRECTLY without swap.
-                    // The swap+transpose path is only correct for K-quants.
-                    let t = Self::dequantize(raw, info.typ, shape_gguf.clone())?;
-                    (t, false)
+                    // F32/F16/BF16: 2D linear weights in GGUF store `rows = shape_gguf[1]`
+                    // contiguous vectors of length `cols = shape_gguf[0]` (`shape_data`), so
+                    // transpose 2D linear weights into `[cols, rows]` for `Tensor::matmul`,
+                    // while keeping `ssm_conv1d` (`[kernel, conv_dim]`) in `shape_gguf` order
+                    // because `causal_conv1d_cached` indexes `c * weight.shape[0] + w_idx`.
+                    let is_conv1d = engine_name.contains("ssm_conv1d");
+                    if is_2d && !is_conv1d {
+                        let t = Self::dequantize(raw, info.typ, shape_data.clone())?;
+                        (t, true)
+                    } else {
+                        let t = Self::dequantize(raw, info.typ, shape_gguf.clone())?;
+                        (t, false)
+                    }
                 }
             };
             if is_2d && needs_transpose {

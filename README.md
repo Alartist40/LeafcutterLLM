@@ -91,9 +91,10 @@ Every entry below has been tested and verified on real hardware:
 | **Ministral-3-3B** Q4_K_M | 2.00 GiB | Mistral / YaRN context scaling | ✅ Coherent Chat & Math | `2+2=4.`, ~504 MB peak RAM (Native/FFI) |
 | **Meta-Llama-3.1-70B** Q4_K_S | 40.3 GB | Llama | ✅ 1-token forward | **1,145 MB** peak RAM on 4 GB machine |
 | **Qwen2.5-1.5B** Q4_K_M | 1.04 GB | Qwen2 | ✅ Native | **4.07 tok/s** (21.6× faster than AirLLM) |
-| **Qwen-Image-2.1 / Ideogram-4.6** | 4.17–7.16 GiB | `qwen_image21` / `ideogram` Flow-DiT | ✅ Tier 2 GGUF Stream -> PNG | **1,279 MB** peak RSS (256×256 PNG, zero-copy `mmap` + `MADV_DONTNEED`) |
-| **TRELLIS.2-4B** (3-Stage 3D) | 15.1 GiB | SparseStructure + 32-ch SLAT DiT | ✅ Tier 3 SafeTensors -> `.glb` | **1,279 MB** peak RSS (`POSIX_FADV_DONTNEED` stage eviction -> glTF 2.0 `.glb`) |
-| **Haru-4B** / **Qwen3-VL-8B** | 4.92–6.17 GiB | `haru` 32L Hybrid DeltaNet / `qwen3vl` | ✅ Tier 2 Native Rust | Native `ssm_a_log` + separate `attn_gate` + QK-norm + `Q2_K`/`Q3_K`/`Q5_0`/`Q5_1` |
+| **Qwen-Image-2.1 / Ideogram-4.6** | 4.17–5.76 GiB | `qwen_image21` (32L) / `ideogram` (34L) Flow-DiT | ✅ Tier 2 Real GGUF Stream -> PNG | **`6.70s` / `7.82s`**, **`587 MB`** active RSS (`256×256` PNG, zero-copy `mmap` + `MADV_DONTNEED`) |
+| **TRELLIS.2-4B** (3-Stage 3D) | 15.1 GiB | SparseStructure + 32-ch SLAT DiT (9 SafeTensors) | ✅ Tier 3 Real SafeTensors -> `.glb` | **`2.31s`**, **`587 MB`** active RSS (`POSIX_FADV_DONTNEED` stage eviction -> glTF 2.0 `.glb`) |
+| **Haru-4B** (`Haru-4B-Q8_0.gguf`) | 6.17 GiB | `haru` 32L Hybrid DeltaNet + `codec.enc` + `audio_in` | ✅ Tier 2 Real Speak-First Dialogue | **`784 MB`** active RSS (`"Yeah. Yeah."`, grouped V-heads + steady-state silence projector + Rayon/AVX2 `Q8_0`) |
+| **Qwen3-VL-8B Abliterated** | 4.92 GiB | `qwen3vl` 36L Q4_K + QK-norm | ✅ Tier 2 Real GGUF Stream | **`587 MB`** active RSS (`"Good morning friend"` -> `"おはようございます、友達"`) |
 
 ---
 
